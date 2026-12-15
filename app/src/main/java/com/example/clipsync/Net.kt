@@ -21,6 +21,7 @@ private const val MAX_MSG = 1_000_000
 
 class IdentityChangedException : Exception("The laptop's identity changed")
 class AuthRejectedException : Exception("The laptop no longer recognizes this phone")
+class CodeRejectedException : Exception("The codes did not match")
 
 object Crypto {
     private val rng = SecureRandom()
@@ -114,7 +115,12 @@ class ClipSyncClient(private val store: DeviceStore) {
     }
 
     /** Pairs with the laptop at [ip]. [onCode] receives the 6-digit code to compare. */
-    fun pair(ip: String, onCode: (String) -> Unit): PairedDevice {
+    /**
+     * Pairs with the laptop at [ip]. [confirmCode] is called with the 6-digit code and must
+     * return true only if the user says it matches the laptop. It may block (it runs on a
+     * background thread).
+     */
+    fun pair(ip: String, confirmCode: (String) -> Boolean): PairedDevice {
         val conn = openTls(ip, null)
         pairingConn = conn
         try {
@@ -137,9 +143,13 @@ class ClipSyncClient(private val store: DeviceStore) {
             conn.send(JSONObject().put("type", "pair_reveal").put("nonce", nonceP))
 
             val code = Crypto.sasCode(conn.fingerprint, nonceP, nonceS, store.deviceId)
-            onCode("${code.take(3)} ${code.drop(3)}")
 
-            conn.socket.soTimeout = 120_000  // a human has to type "y" on the laptop
+            // Block until the user says whether the code matches the laptop's
+            val matches = confirmCode("${code.take(3)} ${code.drop(3)}")
+            conn.send(JSONObject().put("type", "pair_confirm").put("match", matches))
+            if (!matches) throw CodeRejectedException()
+
+            conn.socket.soTimeout = 120_000  // now a human has to type "y" on the laptop
             val resp = conn.read()
             return when (resp.optString("type")) {
                 "pair_ok" -> PairedDevice(
