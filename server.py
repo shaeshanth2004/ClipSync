@@ -1,6 +1,7 @@
 import argparse, asyncio, hashlib, hmac, json, os, secrets, ssl, struct, subprocess, time
 from datetime import datetime, timezone
 
+PHONE_CONFIRM_TIMEOUT = 90   # seconds the phone user has to answer
 MAX_MSG = 1_000_000
 CERT, KEY = "cert.pem", "key.pem"
 DB_PATH = "paired.json"
@@ -95,9 +96,23 @@ async def do_pairing(reader, writer, req):
         code = sas_code(SERVER_FP, nonce_p, nonce_s, device_id)
         print(f"\n=== Pair request from '{name}' (id {device_id[:8]}) ===")
         print(f"=== Code: {code[:3]} {code[3:]} ===")
+        print("Waiting for the phone user to confirm the code...")
+
+        # Step 1: the person holding the phone confirms the code on the phone
+        try:
+            confirm = await asyncio.wait_for(read_msg(reader), PHONE_CONFIRM_TIMEOUT)
+        except asyncio.TimeoutError:
+            print("pairing timed out: the phone never confirmed")
+            return None
+        if confirm.get("type") != "pair_confirm" or confirm.get("match") is not True:
+            await reply(writer, {"type": "pair_denied"})
+            print("pairing denied: the phone user said the code does not match")
+            return None
+
+        # Step 2: only now ask on the laptop
         loop = asyncio.get_running_loop()
         answer = await loop.run_in_executor(
-            None, input, "Does it match the code on the phone? [y/N] ")
+            None, input, "Phone confirmed. Does the code match what the phone shows? [y/N] ")
         if answer.strip().lower() != "y":
             await reply(writer, {"type": "pair_denied"})
             print("pairing denied")

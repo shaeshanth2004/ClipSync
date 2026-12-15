@@ -36,6 +36,8 @@ async def pair():
     digest = hashlib.sha256(f"{fp}|{nonce_p}|{ch['nonce']}|{device_id}".encode()).digest()
     code = f"{int.from_bytes(digest[:4], 'big') % 1_000_000:06d}"
     print(f"Code: {code[:3]} {code[3:]}   <- must match the server terminal")
+    ans = input("Does this match the laptop? [y/N] ")
+    await send(w, {"type": "pair_confirm", "match": ans.strip().lower() == "y"})
     resp = await read_msg(r)
     if resp.get("type") == "pair_ok":
         json.dump({"device_id": device_id, "secret": resp["secret"], "fp": fp}, open(STATE, "w"))

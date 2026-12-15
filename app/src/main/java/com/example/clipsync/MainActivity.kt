@@ -19,6 +19,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import java.net.SocketTimeoutException
 import kotlin.concurrent.thread
 import kotlin.math.max
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
 
@@ -256,10 +258,15 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         codeView.text = code
                         codeView.visibility = View.VISIBLE
-                        pairHint.text = "Does this match the laptop? If yes, type y there. " +
-                                "If not, tap Cancel."
+                        pairHint.text = "Compare this code with the one on your laptop."
                         pairHint.visibility = View.VISIBLE
                     }
+                    val matches = askCodeMatches(code)   // blocks this worker thread
+                    runOnUiThread {
+                        pairHint.text = if (matches) "Now type y on the laptop to finish pairing."
+                        else "Cancelling…"
+                    }
+                    matches
                 }
             }
             result.onSuccess { store.add(it) }
@@ -282,7 +289,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
     private fun setPairingUi(on: Boolean) {
         pairing = on
         pairBtn.isEnabled = !on
@@ -300,6 +306,39 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Forget") { _, _ -> forget(d) }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    // Shows the code in a dialog and waits (on the calling worker thread) for Yes / No
+    private fun askCodeMatches(code: String): Boolean {
+        val answer = CompletableFuture<Boolean>()
+        runOnUiThread {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(ui.dp(24), ui.dp(8), ui.dp(24), 0)
+                addView(ui.text(code, 40f, Palette.primary, true).apply {
+                    letterSpacing = 0.12f
+                    gravity = Gravity.CENTER
+                })
+                addView(
+                    ui.caption("Look at your laptop's screen. Is it showing exactly the same code?")
+                        .apply { gravity = Gravity.CENTER },
+                    ui.params(topDp = 8)
+                )
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Does this match the code on your laptop?")
+                .setView(box)
+                .setCancelable(false)
+                .setPositiveButton("Yes, it matches") { _, _ -> answer.complete(true) }
+                .setNegativeButton("No") { _, _ -> answer.complete(false) }
+                .show()
+        }
+        return try {
+            answer.get(80, TimeUnit.SECONDS)
+        } catch (e: Exception) {
+            false   // no answer in time counts as "no"
+        }
     }
 
     private fun forget(d: PairedDevice) {
@@ -350,6 +389,9 @@ class MainActivity : AppCompatActivity() {
             "The laptop no longer recognizes this phone. Forget it and pair again."
         is SocketTimeoutException ->
             "Timed out. Is the laptop on, on the same Wi-Fi, and running the server?"
+        is CodeRejectedException ->
+            "Nothing was paired because you said the codes don't match. If they should have " +
+                    "matched, someone on the network may be interfering."
         else -> "Failed: ${e.message}"
     }
 }

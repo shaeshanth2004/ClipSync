@@ -15,7 +15,7 @@ A small, from-scratch "Phone Link" alternative for connecting a **Linux laptop**
 | Two-way JSON `hello` / `hello_ack` | done |
 | TLS with certificate fingerprint pinning | done |
 | Server: pairing, authentication, forget, auto-generated identity | done, tested with `test_client.py` |
-| Android: device list, pairing screen, Connect, Forget | code written, needs on-device testing |
+| Android: device list, pairing screen, Connect, Forget | done, verified on device |
 | mDNS discovery | next |
 | Clipboard sync | planned |
 | File transfer | planned |
@@ -232,4 +232,24 @@ Notes:
 
 ## License
 
-TBD
+MIT License
+
+Copyright (c) 2026 Shaeshanth (@shaeshanth2004)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
