@@ -11,11 +11,12 @@ A small, from-scratch "Phone Link" alternative for connecting a **Linux laptop**
 
 | Milestone | State |
 |---|---|
-| M1: plain TCP "Hello World!" | done |
-| M1.5: two-way JSON `hello` / `hello_ack` | done |
-| M3: TLS with certificate fingerprint pinning | done |
-| M2: pairing (QR code + one-time token) | next |
-| mDNS discovery | planned |
+| Plain TCP "Hello World!" | done |
+| Two-way JSON `hello` / `hello_ack` | done |
+| TLS with certificate fingerprint pinning | done |
+| Server: pairing, authentication, forget, auto-generated identity | done, tested with `test_client.py` |
+| Android: device list, pairing screen, Connect, Forget | done, verified on device |
+| mDNS discovery | next |
 | Clipboard sync | planned |
 | File transfer | planned |
 | Bluetooth fallback | planned |
@@ -27,87 +28,108 @@ Android app  ==== TLS over TCP :7777 ====>  Linux server (Python asyncio)
    [4-byte big-endian length][UTF-8 JSON body]
 ```
 
-- **Framing:** every message is a 4-byte big-endian length followed by that many bytes of JSON. The server drops connections announcing a message over 1,000,000 bytes.
-- **Messages (v1):**
-    - phone sends `{"type":"hello","version":1,"name":"<phone model>"}`
-    - server replies `{"type":"hello_ack","version":1,"name":"linux-laptop"}`
-    - anything else gets `{"type":"error","reason":"unknown type"}`
-- **Encryption:** the server presents a self-signed certificate. The phone does not trust certificate authorities. Instead it pins the **SHA-256 fingerprint** of the laptop's certificate and aborts the handshake if the certificate presented doesn't match.
+- **Framing:** every message is a 4-byte big-endian length followed by that many bytes of JSON. Messages over 1,000,000 bytes are rejected.
+- **Identity of the laptop:** a self-signed certificate. The phone doesn't trust certificate authorities. It saves the certificate's **SHA-256 fingerprint** during pairing and refuses to talk to any other certificate afterwards.
+- **Identity of the phone:** a random device ID (created on first launch) plus a secret issued by the laptop during pairing. The laptop stores only a **hash** of the secret.
+
+### Protocol
+
+Every connection must start with `pair_request` or `auth`, or it is dropped (10 second limit for the first message).
+
+| Message | Direction | Purpose |
+|---|---|---|
+| `pair_request` `{device_id, name, commit}` | phone → laptop | Start pairing. `commit` is SHA-256 (hex) of the phone's nonce |
+| `pair_challenge` `{nonce}` | laptop → phone | Laptop's nonce |
+| `pair_reveal` `{nonce}` | phone → laptop | Phone reveals its nonce (laptop checks it against `commit`) |
+| `pair_ok` `{secret, server_name}` / `pair_denied` | laptop → phone | Result after the user confirms the code on the laptop |
+| `auth` `{device_id, secret}` | phone → laptop | Every later connection starts with this |
+| `auth_ok` / `auth_failed` | laptop → phone | Result |
+| `hello` → `hello_ack` | phone → laptop | Basic liveness exchange (needs auth) |
+| `forget` → `forget_ok` | phone → laptop | Removes this phone from the laptop (needs auth) |
+| `error` `{reason}` | laptop → phone | Anything refused |
+
+### Pairing and the 6-digit code
+
+1. The phone connects over TLS and records the fingerprint the laptop presents (no secrets are sent at this point).
+2. Commit, challenge, reveal: the phone commits to a random nonce first, the laptop answers with its own, then the phone reveals. Committing first stops a man-in-the-middle from grinding for a matching code.
+3. Both sides compute the same code:
+   `SHA-256("<server fingerprint>|<phone nonce>|<laptop nonce>|<device id>")`, take the first 4 bytes as a big-endian number, mod 1,000,000, zero-padded to 6 digits.
+   The fingerprint is 64 uppercase hex characters without colons, and nonces are the lowercase hex strings exactly as sent.
+4. The phone shows the code, the laptop terminal shows it too. If they match, type `y` on the laptop.
+5. The laptop creates a 256-bit secret, stores its hash, and sends the secret to the phone once. The phone saves the fingerprint, IP and secret. From then on it connects automatically with no typing.
+
+If someone sits between the phone and the laptop during pairing, the two sides see different fingerprints and therefore different codes. Answer `N`.
 
 ### Security model
 
-What it protects against today:
+Protected today:
 - **Eavesdropping and tampering:** the connection is encrypted and integrity-protected.
-- **Server impersonation:** an attacker can't forge the laptop without its private key (`key.pem`), and a different certificate has a different fingerprint, so the phone rejects it.
+- **Server impersonation:** the phone pins the saved fingerprint. If it ever changes, the app shows a warning instead of connecting (like SSH's "host key changed").
+- **Unknown clients:** nothing works until a device pairs or authenticates. Pairing is closed by default, opens only for 120 seconds with `--pair`, closes again after one success, and handles one request at a time.
+- **Man-in-the-middle during pairing:** defeated by the confirmation code with commit-then-reveal (about a 1 in 1,000,000 chance per attempt).
+- **Stolen server data:** `paired.json` holds only secret hashes, is created owner-only (`600`), and is written atomically. Secrets are compared in constant time, and failed auth costs a 1 second delay.
 
-What it does **not** protect against yet:
-- **Unknown clients:** the laptop doesn't verify the phone, so anyone who can reach port 7777 can connect. Pairing (next milestone) fixes this.
-- **A stolen `key.pem`:** keep it private (`chmod 600`, gitignored).
-- **A wrongly obtained fingerprint:** only enter a fingerprint you read from your own laptop. Never paste the one from a mismatch error just to make it go away.
+Not covered yet:
+- The phone stores its secret in app-private storage, not in the Android Keystore.
+- No rate limiting beyond the 1 second delay, and no multi-user permissions.
+- A stolen `key.pem` lets someone impersonate the laptop. Keep it private.
+- Devices are found by typing an IP (mDNS discovery is next).
 
 ## Repository layout
 
 ```
 ClipSync/
-├── server.py            # Linux TLS server
-├── cert.pem             # server certificate (public)
-├── key.pem              # server private key (NEVER commit; in .gitignore)
+├── server.py            # Linux TLS server (pairing, auth, forget)
+├── test_client.py       # Python stand-in for the phone, for testing the server
+├── cert.pem, key.pem    # generated on first run (key.pem is secret)
+├── paired.json          # generated: paired devices (secret hashes only)
+├── client_state.json    # generated by test_client.py
 └── android/             # Android Studio project (Kotlin, Views)
-    └── app/src/main/
-        ├── AndroidManifest.xml
-        └── java/.../MainActivity.kt
+    └── app/src/main/java/com/example/clipsync/
+        ├── MainActivity.kt   # UI: device list, pairing screen, Forget
+        ├── Net.kt            # TLS + pinning, pairing code, pair/hello/forget
+        └── DeviceStore.kt    # device ID + saved laptops (SharedPreferences)
 ```
+
+`.gitignore` should contain `key.pem`, `cert.pem`, `paired.json` and `client_state.json`.
 
 ## Requirements
 
-- **Laptop:** Linux, Python 3.8+ (standard library only), `openssl`
+- **Laptop:** Linux, Python 3.8+ (standard library only), `openssl` (used once to create the certificate)
 - **Phone:** Android (tested on Android 17), debugging enabled
 - **Dev machine:** Android Studio
 - Laptop and phone on the **same Wi-Fi network**
 
-## Setup
+## Quick start
 
-### 1. Create the server identity (once)
-
-```bash
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
-  -nodes -keyout key.pem -out cert.pem -days 3650 -subj "/CN=clipsync-laptop"
-chmod 600 key.pem
-echo "key.pem" >> .gitignore
-```
-
-Re-running this creates a brand-new identity, so the fingerprint changes and the phone must be updated.
-
-### 2. Firewall
-
-Only allow your phone (or home subnet) to reach the port:
+### 1. Run the server
 
 ```bash
-sudo ufw allow from 192.168.1.5 to any port 7777 proto tcp
-# or the whole subnet, if the phone's IP changes:
-# sudo ufw allow from 192.168.1.0/24 to any port 7777 proto tcp
+python3 -u server.py --pair
 ```
 
-An IP rule is noise reduction, not authentication.
-
-### 3. Run the server
-
-```bash
-python3 -u server.py
-```
-
-Expected startup output:
+On the first run it creates `cert.pem` and `key.pem` itself and prints:
 
 ```
+No server identity found, generating a new one...
+pairing is OPEN for 120 seconds
 listening (TLS) on 0.0.0.0:7777
 fingerprint: AB:CD:EF:...
 ```
 
-Copy the fingerprint. Find the laptop's LAN IP with `hostname -I`.
+Find the laptop's LAN IP with `hostname -I`, and allow the phone through the firewall:
 
-### 4. Build the Android app
+```bash
+sudo ufw allow from 192.168.1.5 to any port 7777 proto tcp
+# or the whole subnet if the phone's IP changes:
+# sudo ufw allow from 192.168.1.0/24 to any port 7777 proto tcp
+```
 
-- Create the project with the **Empty Views Activity** template (Kotlin).
+An IP rule only reduces noise, it is not authentication.
+
+### 2. Build and run the Android app
+
+- Template: **Empty Views Activity** (Kotlin).
 - Manifest permissions, above `<application>`:
 
 ```xml
@@ -115,63 +137,119 @@ Copy the fingerprint. Find the laptop's LAN IP with `hostname -I`.
 <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 ```
 
-- `MainActivity.kt` builds a small UI in code: a laptop IP field, a fingerprint field, a **Send hello** button, and a status line. Both fields are saved with `SharedPreferences`. The fingerprint check ignores colons, spaces and case, and complains clearly if the value isn't 64 hex characters.
-- On Android 17+ (API 37) the app requests `ACCESS_LOCAL_NETWORK` at launch. Accept the prompt.
+- On Android 17+ (API 37) the app asks for `ACCESS_LOCAL_NETWORK` at launch. Accept it, otherwise LAN connections just time out.
 
-### 5. Test
+### 3. Pair
 
-1. Paste the server's fingerprint into the app (send it to yourself, don't type it) and tap **Send hello**.
-2. Expected app status: `Reply: {"type":"hello_ack","version":1,"name":"linux-laptop"}`
-3. Negative test: change one character of the fingerprint. You should get `fingerprint mismatch`, which is the pinning working.
+1. In the app, enter the laptop IP and tap **Pair new laptop**.
+2. A 6-digit code appears on the phone and in the server terminal.
+3. If they match, type `y` on the laptop. The laptop appears in the app's list.
+
+### 4. Use it
+
+- **Connect** authenticates with the saved fingerprint and secret and sends a `hello`.
+- **Forget** removes the phone from the laptop (the entry in `paired.json` is deleted) and then from the phone. If the laptop is offline, the app offers to remove it locally and shows the `--revoke` command to run later.
+
+### Server commands
+
+| Command | What it does |
+|---|---|
+| `python3 -u server.py` | Run the server (pairing closed) |
+| `python3 -u server.py --pair` | Run with pairing open for 120 seconds |
+| `python3 server.py --list` | List paired devices with last-seen times |
+| `python3 server.py --revoke <id or prefix>` | Remove a paired device |
+
+To start over completely: stop the server, delete `cert.pem key.pem paired.json`, and start it again. Every phone must then pair again, and old pairings will show the identity-changed warning.
+
+## Testing the server without a phone
+
+```bash
+python3 -u server.py --pair        # terminal A
+python3 test_client.py pair        # terminal B: compare codes, type y in terminal A
+python3 test_client.py hello       # auth_ok, then hello_ack
+python3 server.py --list           # shows the device
+python3 test_client.py forget      # forget_ok, entry removed
+```
+
+Other checks: restart the server without `--pair` (pairing should be refused), run `--revoke` and then `hello` (should get `auth_failed`), and edit `fp` in `client_state.json` (should print `SERVER IDENTITY CHANGED!`).
+
+## Android test checklist
+
+1. Pair from the app, compare the codes, type `y`. The laptop shows up in the list.
+2. **Connect** shows `Connected to linux-laptop`, and `--list` shows the phone.
+3. **Forget** empties the list and `--list` shows nothing.
+4. Pair again, run `--revoke <id>` on the laptop, tap **Connect**: the app says the laptop no longer recognizes the phone.
+5. Pair again, then delete `cert.pem key.pem paired.json` and restart the server: **Connect** shows the identity-changed warning.
 
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
-| App times out (`failed to connect ... after 3000ms`), server prints nothing | Packets aren't arriving. On Android 17, check the `ACCESS_LOCAL_NETWORK` permission, then firewall and router (below) |
-| `Connection refused` | Server isn't running, or the IP/port is wrong |
-| Server log: `bad message: message too large (369295618)` | The client is doing TLS but the server is plain TCP. An old server instance is running or `ssl=ctx` is missing. `pkill -f server.py`, restart |
-| App: `fingerprint mismatch: AB:CD...` | The pinned value doesn't match the certificate the server presents. Re-copy the server's `fingerprint:` line, or check that `cert.pem` wasn't regenerated |
-| App: `entered fingerprint is not valid` | The field is empty or isn't 64 hex characters |
-| Server seems silent | Its output is in another terminal. Run `tty`, or restart it in the window you're watching |
+| App times out, server prints nothing | Packets aren't arriving. On Android 17 check the `ACCESS_LOCAL_NETWORK` permission, then firewall and router (below) |
+| `Connection refused` | Server isn't running, or wrong IP/port |
+| `pairing is closed` | Start the server with `--pair` (the window lasts 120 seconds) |
+| Server log: `message too large (369295618)` | A TLS client reached a plain-TCP server: an old server instance is still running. `pkill -f server.py` and restart |
+| App: identity-changed warning, or test client: `SERVER IDENTITY CHANGED!` | The laptop's certificate is different from the one saved. Expected after regenerating `cert.pem`. Forget the laptop and pair again, but only if you trust the network |
+| App: "no longer recognizes this phone" | The laptop's entry was revoked or `paired.json` was reset. Forget and pair again |
+| `test_client.py`: `FileNotFoundError: client_state.json` | Not paired yet. Run `python3 test_client.py pair` first |
+| Server seems silent | Output is in another terminal. Run `tty`, or restart it in the window you're watching |
+| Pairing hangs on the laptop | The server waits at `[y/N]`. If the phone gave up, press Enter once to clear it |
+| `openssl not found` on first run | `sudo apt install openssl` |
 | `Address already in use` | Another process owns 7777: `sudo ss -tlnp \| grep 7777` |
 
 **If the phone times out, in order:**
-1. **Android local network permission.** Apps targeting API 37 are blocked from LAN access without `ACCESS_LOCAL_NETWORK`, and TCP just times out. Declare and request it (or temporarily set `targetSdk = 36`).
-2. **Firewall.** `sudo ufw status verbose`, and `sudo dmesg | grep -i "UFW BLOCK" | tail`.
-3. **Do packets arrive at all?** `sudo tcpdump -ni any port 7777` while tapping the button.
-4. **Router client isolation.** Try the phone's hotspot with the laptop connected to it.
-5. **Rule out the app.** Run `python3 -m http.server 7777` and open `http://<laptop-ip>:7777` in the phone browser.
+1. **Android local network permission** (API 37 blocks LAN access without it, and TCP just times out). Or temporarily set `targetSdk = 36`.
+2. **Firewall:** `sudo ufw status verbose`, and `sudo dmesg | grep -i "UFW BLOCK" | tail`.
+3. **Do packets arrive?** `sudo tcpdump -ni any port 7777` while tapping the button.
+4. **Router client isolation:** try the phone's hotspot with the laptop connected to it.
+5. **Rule out the app:** run `python3 -m http.server 7777` and open `http://<laptop-ip>:7777` in the phone browser.
 
 Notes:
-- `nc -zv <ip> 7777` from the laptop only proves something is listening locally. It skips the firewall.
+- `nc -zv <ip> 7777` from the laptop only proves something is listening locally (it skips the firewall).
 - Wireless debugging working only proves laptop-to-phone connectivity.
-- `openssl s_client -connect <ip>:7777 </dev/null` is a quick way to see the certificate and confirm the server speaks TLS.
+- `openssl s_client -connect <ip>:7777 </dev/null` shows the certificate and confirms the server speaks TLS.
 
 ## Roadmap
 
-- [x] **M1:** plain TCP "Hello World!"
-- [x] **M1.5:** two-way JSON `hello` / `hello_ack`
-- [x] **M3:** TLS with fingerprint pinning
-- [ ] **M2: pairing:**
-    - `server.py --pair` shows a QR code with fingerprint, IP, port and a one-time token (expires in about two minutes, single use)
-    - the phone scans it, connects over pinned TLS, and sends the token
-    - the server stores a **hash** of a new long-term secret per device and returns the secret once
-    - every later connection starts by authenticating with device ID and secret (constant-time comparison); unauthenticated connections are dropped before any other message is processed
-    - later option: Keystore-backed mutual TLS instead of a shared secret
-- [ ] **mDNS discovery** (`_clipsync._tcp`) so the phone finds the laptop without typing an IP
+- [x] Plain TCP "Hello World!"
+- [x] Two-way JSON `hello` / `hello_ack`
+- [x] TLS with fingerprint pinning
+- [x] Server: pairing with code confirmation, auth, forget, `--list` / `--revoke`, auto-generated identity
+- [ ] Android: device list, pairing screen, Connect, Forget (written, awaiting on-device test)
+- [ ] **mDNS discovery** (`_clipsync._tcp`): the laptop advertises itself, the phone lists nearby laptops, so no more typing IPs
 - [ ] **Clipboard, Linux to phone** (writing the clipboard from the background is allowed on Android)
 - [ ] **Clipboard, phone to Linux** (background reads are blocked since Android 10, so start with a share sheet or Quick Settings tile)
 - [ ] **File transfer** on a separate connection with progress
 - [ ] **Bluetooth fallback** (RFCOMM for small messages, BLE for discovery)
+- [ ] Hardening: secrets in the Android Keystore, optional mutual TLS with a Keystore-backed phone key, better rate limiting
 
 ## Design notes
 
-- **Linux clipboard:** X11 is simple. Wayland needs a data-control protocol that GNOME doesn't implement. Plan: one clipboard interface with several backends (X11, wlroots/KDE data-control, a small GNOME Shell extension over D-Bus, and a manual "send clipboard" mode that works everywhere), picked at runtime from `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP`.
+- **Linux clipboard:** X11 is simple. Wayland needs a data-control protocol that GNOME doesn't implement. Plan: one clipboard interface with several backends (X11, wlroots/KDE data-control, a small GNOME Shell extension over D-Bus, and a manual "send clipboard" mode that works everywhere), chosen at runtime from `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP`.
 - **Android clipboard:** background reads are blocked since Android 10, and One UI battery management may kill background services.
-- **Local network access:** Android 17 gates LAN access behind a runtime permission. `NsdManager` offers a system picker as an alternative for discovery.
+- **Local network access:** Android 17 gates LAN access behind a runtime permission. `NsdManager` also offers a system picker as an alternative for discovery.
 - **Message evolution:** future types include `ping`/`pong`, `clipboard`, `file_offer`, `file_accept`, `file_reject`, with file bytes on a separate connection.
 
 ## License
 
-TBD
+MIT License
+
+Copyright (c) 2026 Shaeshanth (@shaeshanth2004)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

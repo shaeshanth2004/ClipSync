@@ -1,0 +1,69 @@
+import asyncio, hashlib, json, os, secrets, ssl, struct, sys, uuid
+
+HOST, PORT = "127.0.0.1", 7777   # same laptop; use the LAN IP from another machine
+STATE = "client_state.json"
+
+async def read_msg(r):
+    (n,) = struct.unpack(">I", await r.readexactly(4))
+    return json.loads(await r.readexactly(n))
+
+async def send(w, obj):
+    body = json.dumps(obj).encode()
+    w.write(struct.pack(">I", len(body)) + body)
+    await w.drain()
+
+async def connect(pinned=None):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE   # we do our own pinning below
+    r, w = await asyncio.open_connection(HOST, PORT, ssl=ctx)
+    der = w.get_extra_info("ssl_object").getpeercert(binary_form=True)
+    fp = hashlib.sha256(der).hexdigest().upper()
+    if pinned and fp != pinned:
+        w.close()
+        sys.exit(f"SERVER IDENTITY CHANGED!\n expected {pinned}\n got      {fp}")
+    return r, w, fp
+
+async def pair():
+    r, w, fp = await connect()
+    device_id, nonce_p = str(uuid.uuid4()), secrets.token_hex(16)
+    await send(w, {"type": "pair_request", "device_id": device_id, "name": "test-client",
+                   "commit": hashlib.sha256(nonce_p.encode()).hexdigest()})
+    ch = await read_msg(r)
+    if ch.get("type") != "pair_challenge":
+        return print("server said:", ch)
+    await send(w, {"type": "pair_reveal", "nonce": nonce_p})
+    digest = hashlib.sha256(f"{fp}|{nonce_p}|{ch['nonce']}|{device_id}".encode()).digest()
+    code = f"{int.from_bytes(digest[:4], 'big') % 1_000_000:06d}"
+    print(f"Code: {code[:3]} {code[3:]}   <- must match the server terminal")
+    ans = input("Does this match the laptop? [y/N] ")
+    await send(w, {"type": "pair_confirm", "match": ans.strip().lower() == "y"})
+    resp = await read_msg(r)
+    if resp.get("type") == "pair_ok":
+        json.dump({"device_id": device_id, "secret": resp["secret"], "fp": fp}, open(STATE, "w"))
+        print("paired!")
+    else:
+        print("server said:", resp)
+    w.close()
+
+async def session(msg_type):
+    st = json.load(open(STATE))
+    r, w, _ = await connect(pinned=st["fp"])   # fingerprint saved at pairing, no typing
+    await send(w, {"type": "auth", "device_id": st["device_id"], "secret": st["secret"]})
+    resp = await read_msg(r)
+    print(resp)
+    if resp.get("type") != "auth_ok":
+        return
+    await send(w, {"type": msg_type, "version": 1, "name": "test-client"})
+    print(await read_msg(r))
+    if msg_type == "forget":
+        os.remove(STATE)
+    w.close()
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+if cmd == "pair":
+    asyncio.run(pair())
+elif cmd in ("hello", "forget"):
+    asyncio.run(session(cmd))
+else:
+    print("usage: python3 test_client.py pair|hello|forget")
