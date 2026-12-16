@@ -1,1 +1,8 @@
-{}
+{
+  "b32b8fd8-13a4-4d50-8bdb-d2cb0c470a09": {
+    "name": "SM-S926B",
+    "secret_hash": "db9e868b00bba71d4d3167d6b56dd48e6d64ca95a8fc8ea3deee256704d67df5",
+    "paired_at": "2026-12-15T11:55:08+00:00",
+    "last_seen": "2026-12-15T11:55:10+00:00"
+  }
+}
