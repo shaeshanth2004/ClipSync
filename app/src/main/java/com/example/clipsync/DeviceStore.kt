@@ -67,4 +67,11 @@ class DeviceStore(context: Context) {
         }
         prefs.edit().putString("devices", arr.toString()).apply()
     }
+
+    // Called by discovery when a paired laptop shows up at a new address
+    fun updateIp(fp: String, ip: String) {
+        val all = list()
+        if (all.none { it.fp == fp && it.ip != ip }) return
+        save(all.map { if (it.fp == fp) it.copy(ip = ip) else it })
+    }
 }
