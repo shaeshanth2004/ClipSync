@@ -16,7 +16,7 @@ A small, from-scratch "Phone Link" alternative for connecting a **Linux laptop**
 | TLS with certificate fingerprint pinning | done |
 | Server: pairing, authentication, forget, auto-generated identity | done, tested with `test_client.py` |
 | Android: device list, pairing screen, Connect, Forget | done, verified on device |
-| mDNS discovery | next |
+| mDNS discovery | done |
 | Clipboard sync | planned |
 | File transfer | planned |
 | Bluetooth fallback | planned |

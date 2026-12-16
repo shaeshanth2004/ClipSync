@@ -1,11 +1,13 @@
-import argparse, asyncio, hashlib, hmac, json, os, secrets, ssl, struct, subprocess, time
+import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, socket, ssl, struct, subprocess, time
 from datetime import datetime, timezone
 
 PHONE_CONFIRM_TIMEOUT = 90   # seconds the phone user has to answer
 MAX_MSG = 1_000_000
 CERT, KEY = "cert.pem", "key.pem"
 DB_PATH = "paired.json"
-SERVER_NAME = "linux-laptop"
+PORT = 7777
+SERVICE_TYPE = "_clipsync._tcp"
+SERVER_NAME = socket.gethostname()   # was "linux-laptop": now each laptop has a recognizable name
 FIRST_MSG_TIMEOUT = 10   # seconds a new connection has to send its first message
 PAIRING_WINDOW = 120     # seconds pairing stays open after --pair
 
@@ -67,6 +69,25 @@ def save_db(db):
     with os.fdopen(fd, "w") as f:
         json.dump(db, f, indent=2)
     os.replace(tmp, DB_PATH)  # atomic swap, never a half-written file
+
+
+# ---------- mDNS advertisement ----------
+def start_advertising():
+    """Announce the server on the local network (mDNS) through Avahi."""
+    exe = shutil.which("avahi-publish-service")
+    if not exe:
+        print("discovery is OFF: avahi-publish-service not found (sudo apt install avahi-utils)")
+        return None
+    proc = subprocess.Popen(
+        [exe, f"ClipSync on {SERVER_NAME}", SERVICE_TYPE, str(PORT),
+         "v=1", f"name={SERVER_NAME}", f"fp={SERVER_FP[:16]}"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.5)
+    if proc.poll() is not None:
+        print("discovery is OFF: avahi-publish-service exited (is avahi-daemon running?)")
+        return None
+    print(f"announcing {SERVICE_TYPE} on the local network")
+    return proc
 
 
 # ---------- pairing ----------
@@ -205,11 +226,17 @@ async def main(open_pairing):
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(CERT, KEY)
 
-    server = await asyncio.start_server(handle, "0.0.0.0", 7777, ssl=ctx)
-    print("listening (TLS) on 0.0.0.0:7777")
+    server = await asyncio.start_server(handle, "0.0.0.0", PORT, ssl=ctx)
+    print(f"listening (TLS) on 0.0.0.0:{PORT}")
     print("fingerprint:", pretty(SERVER_FP))
-    async with server:
-        await server.serve_forever()
+
+    advertiser = start_advertising()
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        if advertiser:
+            advertiser.terminate()   # stop announcing when the server stops
 
 def ensure_identity():
     """Create cert.pem / key.pem on first run."""
