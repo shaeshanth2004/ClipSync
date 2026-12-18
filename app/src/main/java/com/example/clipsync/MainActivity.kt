@@ -1,5 +1,6 @@
 package com.example.clipsync
 
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -9,6 +10,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
@@ -17,10 +19,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.net.SocketTimeoutException
-import kotlin.concurrent.thread
-import kotlin.math.max
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var deviceSub: TextView
     private lateinit var statusView: TextView
     private lateinit var deviceList: LinearLayout
+    private lateinit var nearbyList: LinearLayout
     private lateinit var pairCard: LinearLayout
     private lateinit var ipInput: EditText
     private lateinit var pairBtn: TextView
@@ -45,8 +48,17 @@ class MainActivity : AppCompatActivity() {
     private lateinit var codeView: TextView
     private lateinit var pairHint: TextView
 
+    private var discovery: Discovery? = null
+    private var nearby: List<FoundLaptop> = emptyList()
+
     @Volatile private var pairingCancelled = false
     private var pairing = false
+
+    // Discovery can only start once the local-network permission is granted
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) startDiscoveryIfAllowed()
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Dark mode makes dialogs match the dark blue theme
@@ -56,12 +68,14 @@ class MainActivity : AppCompatActivity() {
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false      // light icons on the dark background
+            isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
 
-        if (Build.VERSION.SDK_INT >= 37) {
-            requestPermissions(arrayOf(localNetPermission), 1)
+        if (Build.VERSION.SDK_INT >= 37 &&
+            checkSelfPermission(localNetPermission) != PackageManager.PERMISSION_GRANTED
+        ) {
+            permissionLauncher.launch(localNetPermission)
         }
 
         ui = UiKit(this)
@@ -70,6 +84,59 @@ class MainActivity : AppCompatActivity() {
 
         buildUi()
         render()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        startDiscoveryIfAllowed()
+    }
+
+    override fun onStop() {
+        discovery?.stop()                  // don't listen for mDNS while in the background
+        super.onStop()
+    }
+
+    // ---------- discovery ----------
+    private fun startDiscoveryIfAllowed() {
+        if (Build.VERSION.SDK_INT < 34) return
+        val allowed = Build.VERSION.SDK_INT < 37 ||
+                checkSelfPermission(localNetPermission) == PackageManager.PERMISSION_GRANTED
+        if (!allowed) return
+        val d = discovery ?: Discovery(this) { list -> onFound(list) }.also { discovery = it }
+        d.start()
+    }
+
+    private fun onFound(list: List<FoundLaptop>) {
+        nearby = list
+        // Keep saved IPs fresh: match paired laptops by fingerprint prefix. This is harmless
+        // even if forged, because connecting still requires the pinned certificate.
+        var changed = false
+        for (f in list) {
+            if (f.fpPrefix.isEmpty()) continue
+            val d = store.list().firstOrNull { it.fp.startsWith(f.fpPrefix) } ?: continue
+            if (d.ip != f.ip) {
+                store.updateIp(d.fp, f.ip)
+                changed = true
+            }
+        }
+        if (changed) render() else renderNearby()
+    }
+
+    private fun renderNearby() {
+        nearbyList.removeAllViews()
+        val pairedFps = store.list().map { it.fp }
+        val fresh = nearby.filter { f ->
+            f.fpPrefix.isEmpty() || pairedFps.none { it.startsWith(f.fpPrefix) }
+        }
+        if (fresh.isEmpty()) {
+            val msg = if (Build.VERSION.SDK_INT >= 34) "Looking for laptops running the server…"
+            else "Discovery needs Android 14 or newer"
+            nearbyList.addView(ui.caption(msg), ui.params(topDp = 6))
+            return
+        }
+        for (f in fresh) {
+            nearbyList.addView(ui.nearbyRow(f.name, f.ip) { startPairing(f.ip) })
+        }
     }
 
     // ---------- layout ----------
@@ -106,6 +173,7 @@ class MainActivity : AppCompatActivity() {
             addView(deviceList)
         }
 
+        nearbyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ipInput = ui.input("Laptop IP, e.g. 192.168.1.7")
         pairBtn = ui.button("Pair new laptop") { startPairing() }
         cancelBtn = ui.button("Cancel", ButtonStyle.SECONDARY) {
@@ -124,7 +192,10 @@ class MainActivity : AppCompatActivity() {
         pairCard = ui.card().apply {
             addView(ui.sectionLabel("Add a laptop"))
             addView(ui.caption("On the laptop run:  python3 server.py --pair"), ui.params(topDp = 6))
-            addView(ipInput, ui.params(topDp = 12))
+            addView(ui.caption("Nearby laptops"), ui.params(topDp = 14))
+            addView(nearbyList)
+            addView(ui.caption("Or enter an IP address"), ui.params(topDp = 14))
+            addView(ipInput, ui.params(topDp = 6))
             addView(pairBtn, ui.params(topDp = 12))
             addView(cancelBtn, ui.params(topDp = 8))
             addView(codeView, ui.params(topDp = 12))
@@ -193,6 +264,7 @@ class MainActivity : AppCompatActivity() {
             deviceLabel.text = sel.name
             deviceSub.text = sel.ip
         }
+        renderNearby()
     }
 
     private fun setStatus(text: String, tone: Tone) {
@@ -215,9 +287,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun focusPairing() {
         scroll.post { scroll.smoothScrollTo(0, pairCard.top) }
-        ipInput.requestFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .showSoftInput(ipInput, InputMethodManager.SHOW_IMPLICIT)
+        if (nearby.isEmpty()) {
+            ipInput.requestFocus()
+            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(ipInput, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun connectTo(d: PairedDevice) {
@@ -240,9 +314,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     // ---------- pairing ----------
-    private fun startPairing() {
+    private fun startPairing(ipOverride: String? = null) {
         if (pairing) return
-        val ip = ipInput.text.toString().trim()
+        if (ipOverride != null) ipInput.setText(ipOverride)
+        val ip = (ipOverride ?: ipInput.text.toString()).trim()
         if (ip.isEmpty()) {
             setStatus("Enter the laptop's IP first", Tone.ERROR)
             scroll.post { scroll.smoothScrollTo(0, 0) }
@@ -289,24 +364,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-    private fun setPairingUi(on: Boolean) {
-        pairing = on
-        pairBtn.isEnabled = !on
-        pairBtn.alpha = if (on) 0.5f else 1f
-        ipInput.isEnabled = !on
-        cancelBtn.visibility = if (on) View.VISIBLE else View.GONE
-        connectButton.alpha = if (on) 0.4f else 1f
-    }
-
-    // ---------- forget ----------
-    private fun confirmForget(d: PairedDevice) {
-        AlertDialog.Builder(this)
-            .setTitle("Forget ${d.name}?")
-            .setMessage("This phone will be removed from the laptop too. You'll need to pair again.")
-            .setPositiveButton("Forget") { _, _ -> forget(d) }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
 
     // Shows the code in a dialog and waits (on the calling worker thread) for Yes / No
     private fun askCodeMatches(code: String): Boolean {
@@ -339,6 +396,25 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             false   // no answer in time counts as "no"
         }
+    }
+
+    private fun setPairingUi(on: Boolean) {
+        pairing = on
+        pairBtn.isEnabled = !on
+        pairBtn.alpha = if (on) 0.5f else 1f
+        ipInput.isEnabled = !on
+        cancelBtn.visibility = if (on) View.VISIBLE else View.GONE
+        connectButton.alpha = if (on) 0.4f else 1f
+    }
+
+    // ---------- forget ----------
+    private fun confirmForget(d: PairedDevice) {
+        AlertDialog.Builder(this)
+            .setTitle("Forget ${d.name}?")
+            .setMessage("This phone will be removed from the laptop too. You'll need to pair again.")
+            .setPositiveButton("Forget") { _, _ -> forget(d) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun forget(d: PairedDevice) {
@@ -387,11 +463,11 @@ class MainActivity : AppCompatActivity() {
                     "is impersonating it. Forget it and pair again only if you trust the network."
         is AuthRejectedException ->
             "The laptop no longer recognizes this phone. Forget it and pair again."
-        is SocketTimeoutException ->
-            "Timed out. Is the laptop on, on the same Wi-Fi, and running the server?"
         is CodeRejectedException ->
             "Nothing was paired because you said the codes don't match. If they should have " +
                     "matched, someone on the network may be interfering."
+        is SocketTimeoutException ->
+            "Timed out. Is the laptop on, on the same Wi-Fi, and running the server?"
         else -> "Failed: ${e.message}"
     }
 }

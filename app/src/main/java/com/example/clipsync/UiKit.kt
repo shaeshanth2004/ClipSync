@@ -137,4 +137,22 @@ class UiKit(private val ctx: Context) {
             addView(button("Forget", ButtonStyle.DANGER) { onForget() })
         }
     }
+
+    // ---------- one row of the "Nearby laptops" list ----------
+    fun nearbyRow(name: String, ip: String, onPair: () -> Unit): View {
+        val info = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(text(name, 16f, Palette.textPrimary, true))
+            addView(caption(ip))
+        }
+        return LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(10), dp(10))
+            background = rounded(Palette.surfaceAlt, 14)
+            layoutParams = params(topDp = 8)
+            addView(info, LinearLayout.LayoutParams(0, WRAP, 1f))
+            addView(button("Pair") { onPair() })
+        }
+    }
 }
