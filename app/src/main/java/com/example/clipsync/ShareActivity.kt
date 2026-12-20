@@ -18,7 +18,11 @@ class ShareActivity : Activity() {
 
         when {
             text.isNullOrEmpty() -> { toast("Nothing to send"); finish(); return }
-            text.length > 200_000 -> { toast("Text is too long (max 200,000 characters)"); finish(); return }
+            text.length > MAX_CLIPBOARD_CHARS -> {
+                toast("Text is too long (max 200,000 characters)")
+                finish()
+                return
+            }
             device == null -> {
                 toast("Pair a laptop in ClipSync first")
                 startActivity(Intent(this, MainActivity::class.java))
@@ -28,6 +32,16 @@ class ShareActivity : Activity() {
         }
 
         toast("Sending to ${device.name}…")
+        val sentLive = ClipSyncService.sendClipboard(device.fp, text) { result ->
+            val msg = result.fold(
+                onSuccess = { "Sent to ${device.name}" },
+                onFailure = { e -> "Couldn't send: ${friendly(e)}" }
+            )
+            toast(msg)
+            finish()
+        }
+        if (sentLive) return
+
         thread {
             val msg = try {
                 ClipSyncClient(store).sendClipboard(device, text)
@@ -42,7 +56,8 @@ class ShareActivity : Activity() {
         }
     }
 
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+    private fun toast(s: String) =
+        Toast.makeText(applicationContext, s, Toast.LENGTH_SHORT).show()
 
     private fun friendly(e: Throwable): String = when (e) {
         is IdentityChangedException -> "the laptop's identity changed (open ClipSync)"

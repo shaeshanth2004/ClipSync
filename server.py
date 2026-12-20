@@ -1,20 +1,32 @@
 import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, socket, ssl, struct, subprocess, time
 from datetime import datetime, timezone
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CERT = os.path.join(BASE_DIR, "cert.pem")
+KEY = os.path.join(BASE_DIR, "key.pem")
+DB_PATH = os.path.join(BASE_DIR, "paired.json")
+
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/clipsync-{os.getuid()}"
+SOCK_PATH = os.path.join(RUNTIME_DIR, "clipsync.sock")
+
 MAX_CLIPBOARD_CHARS = 200_000
 PHONE_CONFIRM_TIMEOUT = 90   # seconds the phone user has to answer
 MAX_MSG = 1_000_000
-CERT, KEY = "cert.pem", "key.pem"
-DB_PATH = "paired.json"
 PORT = 7777
 SERVICE_TYPE = "_clipsync._tcp"
-SERVER_NAME = socket.gethostname()   # was "linux-laptop": now each laptop has a recognizable name
-FIRST_MSG_TIMEOUT = 10   # seconds a new connection has to send its first message
-PAIRING_WINDOW = 120     # seconds pairing stays open after --pair
+SERVER_NAME = socket.gethostname()
+FIRST_MSG_TIMEOUT = 10       # seconds a new connection has to send its first message
+PAIRING_WINDOW = 120         # seconds pairing stays open after --pair
+SESSION_IDLE_TIMEOUT = 45    # seconds a session may stay idle before the server closes it
 
 pairing_open_until = 0.0
-pair_lock = None         # created in main() (needs the running event loop)
-SERVER_FP = ""           # 64 uppercase hex chars, set in main()
+pair_lock = None             # created in main() (needs the running event loop)
+SERVER_FP = ""               # 64 uppercase hex chars, set in main()
+last_from_phone_hash = None  # echo suppression for future automatic laptop watchers
+
+# Persistent sessions: one per authenticated device_id.
+sessions = {}                # device_id -> Session
+sessions_lock = None         # created in main() (needs the running event loop)
 
 
 # ---------- framing ----------
@@ -66,10 +78,10 @@ def load_db():
 
 def save_db(db):
     tmp = DB_PATH + ".tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # owner-only
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(db, f, indent=2)
-    os.replace(tmp, DB_PATH)  # atomic swap, never a half-written file
+    os.replace(tmp, DB_PATH)
 
 
 # ---------- mDNS advertisement ----------
@@ -91,6 +103,117 @@ def start_advertising():
     return proc
 
 
+# ---------- persistent sessions ----------
+class Session:
+    """One authenticated TLS connection. Writes are serialized with lock."""
+    def __init__(self, device_id, writer):
+        self.device_id = device_id
+        self.writer = writer
+        self.lock = asyncio.Lock()
+        self.closed = False
+
+    async def send(self, obj):
+        if self.closed:
+            return False
+        async with self.lock:
+            if self.closed:
+                return False
+            try:
+                write_msg(self.writer, obj)
+                await self.writer.drain()
+                return True
+            except (ConnectionError, ssl.SSLError, OSError):
+                self.closed = True
+                return False
+
+    def close(self):
+        self.closed = True
+        self.writer.close()
+
+
+async def register_session(device_id, session):
+    async with sessions_lock:
+        old = sessions.get(device_id)
+        if old is not None:
+            old.close()
+        sessions[device_id] = session
+        print(f"session registered for {device_id[:8]}")
+
+async def remove_session(device_id, session):
+    # Only remove if this handler still owns the entry (prevents a closing old
+    # session from wiping out a newer reconnect).
+    async with sessions_lock:
+        if sessions.get(device_id) is session:
+            del sessions[device_id]
+            print(f"session removed for {device_id[:8]}")
+
+async def broadcast(obj):
+    """Send [obj] to all authenticated devices with an open session."""
+    async with sessions_lock:
+        targets = list(sessions.values())
+    sent = 0
+    for session in targets:
+        if await session.send(obj):
+            sent += 1
+    return sent
+
+
+# ---------- local control socket (for --send and future GNOME extension) ----------
+async def handle_local(reader, writer):
+    try:
+        raw = await asyncio.wait_for(reader.readline(), 5)
+        if not raw:
+            return
+        msg = json.loads(raw.decode("utf-8"))
+        if not isinstance(msg, dict) or msg.get("type") != "changed":
+            resp = {"ok": False, "reason": "unknown command"}
+        else:
+            text = msg.get("text")
+            if not isinstance(text, str) or len(text) > MAX_CLIPBOARD_CHARS:
+                resp = {"ok": False, "reason": "bad clipboard text"}
+            elif not msg.get("force") and sha256_hex(text) == last_from_phone_hash:
+                resp = {"ok": True, "sent": 0, "skipped": True}
+            else:
+                clip_id = secrets.token_hex(8)
+                sent = await broadcast({"type": "clipboard", "id": clip_id, "text": text})
+                # Log size only, never the content
+                print(f"pushed clipboard ({len(text)} chars) to {sent} device(s)")
+                resp = {"ok": True, "sent": sent}
+        writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+        await writer.drain()
+    except (asyncio.TimeoutError, asyncio.LimitOverrunError, ValueError, OSError) as e:
+        try:
+            writer.write((json.dumps({"ok": False, "reason": str(e)}) + "\n").encode("utf-8"))
+            await writer.drain()
+        except OSError:
+            pass
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            pass
+
+
+async def start_local_server():
+    os.makedirs(RUNTIME_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.unlink(SOCK_PATH)
+    except FileNotFoundError:
+        pass
+    # Create the socket owner-only right away so no other local user can connect.
+    old_umask = os.umask(0o077)
+    try:
+        srv = await asyncio.start_unix_server(
+            handle_local, path=SOCK_PATH, limit=MAX_MSG + 1024
+        )
+    finally:
+        os.umask(old_umask)
+    os.chmod(SOCK_PATH, 0o600)
+    print(f"local control socket: {SOCK_PATH}")
+    return srv
+
+
 # ---------- pairing ----------
 async def do_pairing(reader, writer, req):
     global pairing_open_until
@@ -105,7 +228,7 @@ async def do_pairing(reader, writer, req):
         await reply(writer, {"type": "error", "reason": "bad pair_request"})
         return None
 
-    async with pair_lock:  # one pairing prompt at a time
+    async with pair_lock:
         nonce_s = secrets.token_hex(16)
         await reply(writer, {"type": "pair_challenge", "nonce": nonce_s})
 
@@ -120,7 +243,6 @@ async def do_pairing(reader, writer, req):
         print(f"=== Code: {code[:3]} {code[3:]} ===")
         print("Waiting for the phone user to confirm the code...")
 
-        # Step 1: the person holding the phone confirms the code on the phone
         try:
             confirm = await asyncio.wait_for(read_msg(reader), PHONE_CONFIRM_TIMEOUT)
         except asyncio.TimeoutError:
@@ -131,7 +253,6 @@ async def do_pairing(reader, writer, req):
             print("pairing denied: the phone user said the code does not match")
             return None
 
-        # Step 2: only now ask on the laptop
         loop = asyncio.get_running_loop()
         answer = await loop.run_in_executor(
             None, input, "Phone confirmed. Does the code match what the phone shows? [y/N] ")
@@ -140,16 +261,16 @@ async def do_pairing(reader, writer, req):
             print("pairing denied")
             return None
 
-        secret = secrets.token_hex(32)           # 256-bit random secret
+        secret = secrets.token_hex(32)
         db = load_db()
         db[device_id] = {
             "name": name,
-            "secret_hash": sha256_hex(secret),   # we never store the secret itself
+            "secret_hash": sha256_hex(secret),
             "paired_at": now(),
             "last_seen": now(),
         }
         save_db(db)
-        pairing_open_until = 0.0                 # close the window after one success
+        pairing_open_until = 0.0
         await reply(writer, {"type": "pair_ok", "secret": secret, "server_name": SERVER_NAME})
         print(f"paired with '{name}'")
         return device_id
@@ -162,21 +283,24 @@ async def do_auth(writer, req):
     entry = db.get(device_id)
     given = sha256_hex(str(req.get("secret", "")))
     expected = entry["secret_hash"] if entry else "0" * 64
-    ok = hmac.compare_digest(given, expected) and entry is not None  # constant-time compare
+    ok = hmac.compare_digest(given, expected) and entry is not None
     if ok:
         entry["last_seen"] = now()
         save_db(db)
         await reply(writer, {"type": "auth_ok", "name": SERVER_NAME})
         return device_id
-    await asyncio.sleep(1)  # slow down guessing
+    await asyncio.sleep(1)
     await reply(writer, {"type": "auth_failed"})
     return None
 
 
 # ---------- connection handler ----------
 async def handle(reader, writer):
+    global last_from_phone_hash
     peer = writer.get_extra_info("peername")
     print(f"connection from {peer}")
+    device_id = None
+    session = None
     try:
         first = await asyncio.wait_for(read_msg(reader), FIRST_MSG_TIMEOUT)
         kind = first.get("type")
@@ -186,52 +310,150 @@ async def handle(reader, writer):
             device_id = await do_auth(writer, first)
         else:
             await reply(writer, {"type": "error", "reason": "authenticate first"})
-            device_id = None
         if device_id is None:
             return
 
-        # Authenticated from here on
-        # Authenticated from here on
+        session = Session(device_id, writer)
+        await register_session(device_id, session)
+
         while True:
-            msg = await read_msg(reader)
+            try:
+                msg = await asyncio.wait_for(read_msg(reader), SESSION_IDLE_TIMEOUT)
+            except asyncio.TimeoutError:
+                print(f"session idle timeout for {device_id[:8]}")
+                break
+
             kind = msg.get("type")
-            if kind == "hello":
-                await reply(writer, {"type": "hello_ack", "version": 1, "name": SERVER_NAME})
+            msg_id = msg.get("id")
+            if kind == "ping":
+                if device_id not in load_db():
+                    await session.send({"type": "auth_failed"})
+                    print(f"closing revoked session for {device_id[:8]}")
+                    break
+                await session.send({"type": "pong"})
+            elif kind == "hello":
+                await session.send({"type": "hello_ack", "version": 1, "name": SERVER_NAME})
             elif kind == "clipboard":
+                if device_id not in load_db():
+                    await session.send({"type": "auth_failed"})
+                    print(f"closing revoked session for {device_id[:8]}")
+                    break
                 text = msg.get("text")
                 if not isinstance(text, str) or len(text) > MAX_CLIPBOARD_CHARS:
-                    await reply(writer, {"type": "error", "reason": "bad clipboard text"})
+                    err_resp = {"type": "error", "reason": "bad clipboard text"}
+                    if msg_id is not None:
+                        err_resp["id"] = msg_id
+                    await session.send(err_resp)
                 else:
                     err = await set_laptop_clipboard(text)
                     if err:
-                        await reply(writer, {"type": "error", "reason": err})
+                        err_resp = {"type": "error", "reason": err}
+                        if msg_id is not None:
+                            err_resp["id"] = msg_id
+                        await session.send(err_resp)
                     else:
-                        # log only the size, never the content
+                        last_from_phone_hash = sha256_hex(text)
                         print(f"clipboard set by {device_id[:8]} ({len(text)} chars)")
-                        await reply(writer, {"type": "clipboard_ok"})
+                        ok_resp = {"type": "clipboard_ok"}
+                        if msg_id is not None:
+                            ok_resp["id"] = msg_id
+                        await session.send(ok_resp)
             elif kind == "forget":
                 db = load_db()
                 db.pop(device_id, None)
                 save_db(db)
-                await reply(writer, {"type": "forget_ok"})
+                await session.send({"type": "forget_ok"})
                 print(f"device {device_id[:8]} forgot itself")
                 return
             else:
-                await reply(writer, {"type": "error", "reason": "unknown type"})
+                await session.send({"type": "error", "reason": "unknown type"})
 
     except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, ssl.SSLError):
         pass
-    except ValueError as e:  # includes bad JSON
+    except ValueError as e:
         print("bad message:", e)
     finally:
-        writer.close()
+        if session is not None:
+            await remove_session(device_id, session)
+            session.close()
+        else:
+            writer.close()
         print(f"{peer} disconnected")
+
+
+# ---------- laptop clipboard helpers ----------
+async def set_laptop_clipboard(text):
+    """Put text on the laptop clipboard. Returns None on success, or an error message."""
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        cmd = ["wl-copy"]
+    elif shutil.which("xclip"):
+        cmd = ["xclip", "-selection", "clipboard"]
+    else:
+        return "no clipboard tool found (sudo apt install wl-clipboard)"
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL)
+    proc.stdin.write(text.encode("utf-8"))
+    await proc.stdin.drain()
+    proc.stdin.close()
+    try:
+        code = await asyncio.wait_for(proc.wait(), 5)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return "clipboard tool timed out"
+    return None if code == 0 else f"clipboard tool failed (exit code {code})"
+
+
+def send_local_clipboard():
+    """Read the laptop clipboard and ask the running server to push it to connected phones."""
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        cmd = ["wl-paste", "--no-newline"]
+    elif shutil.which("xclip"):
+        cmd = ["xclip", "-selection", "clipboard", "-o"]
+    else:
+        raise SystemExit("no clipboard read tool found (sudo apt install wl-clipboard)")
+
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        raise SystemExit("nothing text-based on the clipboard (or clipboard is empty)")
+    text = proc.stdout.decode("utf-8", errors="replace")
+    if not text:
+        raise SystemExit("clipboard is empty")
+    if len(text) > MAX_CLIPBOARD_CHARS:
+        raise SystemExit(f"clipboard text too long ({len(text)} chars, max {MAX_CLIPBOARD_CHARS})")
+
+    payload = (json.dumps({"type": "changed", "text": text, "force": True}) + "\n").encode("utf-8")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    try:
+        sock.connect(SOCK_PATH)
+        sock.sendall(payload)
+        buf = b""
+        while b"\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+    except (FileNotFoundError, ConnectionRefusedError):
+        raise SystemExit(f"server is not running (socket not found: {SOCK_PATH})")
+    finally:
+        sock.close()
+
+    resp = json.loads(buf.decode("utf-8"))
+    if resp.get("ok"):
+        print(f"Sent clipboard ({len(text)} chars) to {resp.get('sent', 0)} device(s).")
+    else:
+        raise SystemExit(f"Failed: {resp.get('reason', 'unknown error')}")
 
 
 # ---------- startup ----------
 async def main(open_pairing):
-    global pair_lock, pairing_open_until, SERVER_FP
+    global pair_lock, pairing_open_until, SERVER_FP, sessions_lock
     pair_lock = asyncio.Lock()
+    sessions_lock = asyncio.Lock()
     SERVER_FP = cert_fp_hex(CERT)
     if open_pairing:
         pairing_open_until = time.time() + PAIRING_WINDOW
@@ -242,6 +464,7 @@ async def main(open_pairing):
     ctx.load_cert_chain(CERT, KEY)
 
     server = await asyncio.start_server(handle, "0.0.0.0", PORT, ssl=ctx)
+    local_server = await start_local_server()
     print(f"listening (TLS) on 0.0.0.0:{PORT}")
     print("fingerprint:", pretty(SERVER_FP))
 
@@ -251,7 +474,18 @@ async def main(open_pairing):
             await server.serve_forever()
     finally:
         if advertiser:
-            advertiser.terminate()   # stop announcing when the server stops
+            advertiser.terminate()
+        local_server.close()
+        await local_server.wait_closed()
+        try:
+            os.unlink(SOCK_PATH)
+        except FileNotFoundError:
+            pass
+        async with sessions_lock:
+            for session in list(sessions.values()):
+                session.close()
+            sessions.clear()
+
 
 def ensure_identity():
     """Create cert.pem / key.pem on first run."""
@@ -262,7 +496,7 @@ def ensure_identity():
         raise SystemExit(f"Only one of {CERT} / {KEY} exists. Delete both to regenerate.")
 
     print("No server identity found, generating a new one...")
-    old_umask = os.umask(0o077)  # key file is created owner-only from the start
+    old_umask = os.umask(0o077)
     try:
         subprocess.run(
             ["openssl", "req", "-x509", "-newkey", "ec",
@@ -277,18 +511,22 @@ def ensure_identity():
     finally:
         os.umask(old_umask)
 
-    # Old pairings were bound to the old identity and can't work with the new one
     if os.path.exists(DB_PATH):
         os.remove(DB_PATH)
         print("Removed old paired.json: every device must pair again.")
 
+
 def cli():
     ap = argparse.ArgumentParser(description="ClipSync server")
     ap.add_argument("--pair", action="store_true", help=f"allow pairing for {PAIRING_WINDOW}s")
+    ap.add_argument("--send", action="store_true", help="push current laptop clipboard to connected phones")
     ap.add_argument("--list", action="store_true", help="list paired devices and exit")
     ap.add_argument("--revoke", metavar="ID", help="remove a device (ID or unique prefix) and exit")
     args = ap.parse_args()
 
+    if args.send:
+        send_local_clipboard()
+        return
     if args.list:
         for did, e in load_db().items():
             print(f"{did}  {e['name']}  paired {e['paired_at']}  last seen {e['last_seen']}")
@@ -310,33 +548,5 @@ def cli():
         pass
 
 
-async def set_laptop_clipboard(text):
-    """Put text on the laptop clipboard. Returns None on success, or an error message."""
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        cmd = ["wl-copy"]
-    elif shutil.which("xclip"):
-        cmd = ["xclip", "-selection", "clipboard"]
-    else:
-        return "no clipboard tool found (sudo apt install wl-clipboard)"
-
-    # These tools keep running in the background to serve the clipboard, so their
-    # output must not be piped back to us, otherwise we would wait forever.
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL)
-    proc.stdin.write(text.encode("utf-8"))
-    await proc.stdin.drain()
-    proc.stdin.close()
-    try:
-        code = await asyncio.wait_for(proc.wait(), 5)
-    except asyncio.TimeoutError:
-        proc.kill()
-        return "clipboard tool timed out"
-    return None if code == 0 else f"clipboard tool failed (exit code {code})"
-
 if __name__ == "__main__":
     cli()
-
-
