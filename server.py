@@ -1,6 +1,7 @@
 import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, socket, ssl, struct, subprocess, time
 from datetime import datetime, timezone
 
+MAX_CLIPBOARD_CHARS = 200_000
 PHONE_CONFIRM_TIMEOUT = 90   # seconds the phone user has to answer
 MAX_MSG = 1_000_000
 CERT, KEY = "cert.pem", "key.pem"
@@ -190,11 +191,24 @@ async def handle(reader, writer):
             return
 
         # Authenticated from here on
+        # Authenticated from here on
         while True:
             msg = await read_msg(reader)
             kind = msg.get("type")
             if kind == "hello":
                 await reply(writer, {"type": "hello_ack", "version": 1, "name": SERVER_NAME})
+            elif kind == "clipboard":
+                text = msg.get("text")
+                if not isinstance(text, str) or len(text) > MAX_CLIPBOARD_CHARS:
+                    await reply(writer, {"type": "error", "reason": "bad clipboard text"})
+                else:
+                    err = await set_laptop_clipboard(text)
+                    if err:
+                        await reply(writer, {"type": "error", "reason": err})
+                    else:
+                        # log only the size, never the content
+                        print(f"clipboard set by {device_id[:8]} ({len(text)} chars)")
+                        await reply(writer, {"type": "clipboard_ok"})
             elif kind == "forget":
                 db = load_db()
                 db.pop(device_id, None)
@@ -204,6 +218,7 @@ async def handle(reader, writer):
                 return
             else:
                 await reply(writer, {"type": "error", "reason": "unknown type"})
+
     except (asyncio.IncompleteReadError, ConnectionError, asyncio.TimeoutError, ssl.SSLError):
         pass
     except ValueError as e:  # includes bad JSON
@@ -294,5 +309,34 @@ def cli():
     except KeyboardInterrupt:
         pass
 
+
+async def set_laptop_clipboard(text):
+    """Put text on the laptop clipboard. Returns None on success, or an error message."""
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        cmd = ["wl-copy"]
+    elif shutil.which("xclip"):
+        cmd = ["xclip", "-selection", "clipboard"]
+    else:
+        return "no clipboard tool found (sudo apt install wl-clipboard)"
+
+    # These tools keep running in the background to serve the clipboard, so their
+    # output must not be piped back to us, otherwise we would wait forever.
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL)
+    proc.stdin.write(text.encode("utf-8"))
+    await proc.stdin.drain()
+    proc.stdin.close()
+    try:
+        code = await asyncio.wait_for(proc.wait(), 5)
+    except asyncio.TimeoutError:
+        proc.kill()
+        return "clipboard tool timed out"
+    return None if code == 0 else f"clipboard tool failed (exit code {code})"
+
 if __name__ == "__main__":
     cli()
+
+

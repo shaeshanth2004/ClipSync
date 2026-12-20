@@ -14,7 +14,7 @@ A small, from-scratch "Phone Link" alternative for connecting a **Linux laptop**
 | Plain TCP "Hello World!" | done |
 | Two-way JSON `hello` / `hello_ack` | done |
 | TLS with certificate fingerprint pinning | done |
-| Server: pairing, authentication, forget, auto-generated identity | done, tested with `test_client.py` |
+| Server: pairing, authe-ntication, forget, auto-generated identity | done, tested with `test_client.py` |
 | Android: device list, pairing screen, Connect, Forget | done, verified on device |
 | mDNS discovery | done |
 | Clipboard sync | planned |
