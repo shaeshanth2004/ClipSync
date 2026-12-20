@@ -17,6 +17,7 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
 const val PORT = 7777
+const val MAX_CLIPBOARD_CHARS = 200_000
 private const val MAX_MSG = 1_000_000
 
 class IdentityChangedException : Exception("The laptop's identity changed")
@@ -43,16 +44,20 @@ object Crypto {
     }
 }
 
-// One TLS connection speaking [4-byte length][JSON]
+// One TLS connection speaking [4-byte length][JSON].
+// send() is safe to call from multiple threads; read() must be called from one thread only.
 class Conn(val socket: SSLSocket, val fingerprint: String) : Closeable {
     private val out = DataOutputStream(socket.outputStream)
     private val input = DataInputStream(socket.inputStream)
+    private val writeLock = Any()
 
     fun send(obj: JSONObject) {
         val body = obj.toString().toByteArray(Charsets.UTF_8)
-        out.writeInt(body.size)
-        out.write(body)
-        out.flush()
+        synchronized(writeLock) {
+            out.writeInt(body.size)
+            out.write(body)
+            out.flush()
+        }
     }
 
     fun read(): JSONObject {
@@ -112,7 +117,12 @@ class ClipSyncClient(private val store: DeviceStore) {
 
     fun sendClipboard(d: PairedDevice, text: String) {
         authenticated(d) { c ->
-            c.send(JSONObject().put("type", "clipboard").put("text", text))
+            c.send(
+                JSONObject()
+                    .put("type", "clipboard")
+                    .put("id", Crypto.randomHex(8))
+                    .put("text", text)
+            )
             val r = c.read()
             if (r.optString("type") != "clipboard_ok") {
                 throw IOException(r.optString("reason", "the laptop did not accept the text"))
@@ -124,7 +134,6 @@ class ClipSyncClient(private val store: DeviceStore) {
         pairingConn?.close()
     }
 
-    /** Pairs with the laptop at [ip]. [onCode] receives the 6-digit code to compare. */
     /**
      * Pairs with the laptop at [ip]. [confirmCode] is called with the 6-digit code and must
      * return true only if the user says it matches the laptop. It may block (it runs on a

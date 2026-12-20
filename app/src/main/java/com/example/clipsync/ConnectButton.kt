@@ -59,7 +59,7 @@ class ConnectButton(context: Context) : FrameLayout(context) {
         val look = when (state) {
             ConnState.NO_DEVICE -> Look(Palette.primary, Palette.primaryDeep, Palette.primary, "Pair\nlaptop", true)
             ConnState.IDLE -> Look(Palette.primary, Palette.primaryDeep, Palette.primary, "Connect", true)
-            ConnState.CONNECTING -> Look(Palette.primaryDeep, Palette.primaryDeep, Palette.primary, "Connecting…", false)
+            ConnState.CONNECTING -> Look(Palette.primaryDeep, Palette.primaryDeep, Palette.primary, "Connecting…", true)
             ConnState.CONNECTED -> Look(Palette.success, Palette.successDeep, Palette.success, "Connected\n✓", true)
             ConnState.ERROR -> Look(Palette.danger, Palette.dangerDeep, Palette.danger, "Retry", true)
         }
