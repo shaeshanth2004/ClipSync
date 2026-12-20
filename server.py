@@ -466,6 +466,7 @@ async def main(open_pairing):
     server = await asyncio.start_server(handle, "0.0.0.0", PORT, ssl=ctx)
     local_server = await start_local_server()
     print(f"listening (TLS) on 0.0.0.0:{PORT}")
+    print(f"server name: {SERVER_NAME}")
     print("fingerprint:", pretty(SERVER_FP))
 
     advertiser = start_advertising()
