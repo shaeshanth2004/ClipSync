@@ -23,6 +23,7 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.math.max
+import android.content.ClipboardManager
 
 class MainActivity : AppCompatActivity() {
 
@@ -96,6 +97,31 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
     }
 
+    // Reads the phone's clipboard (allowed while the app is on screen) and sends it
+    private fun sendClipboard() {
+        val d = store.selected()
+        if (d == null) {
+            setStatus("Pair a laptop first", Tone.ERROR)
+            return
+        }
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrEmpty()) {
+            setStatus("The phone's clipboard is empty", Tone.NEUTRAL)
+            return
+        }
+        setStatus("Sending to ${d.name}…", Tone.NEUTRAL)
+        thread {
+            val result = runCatching { client.sendClipboard(d, text) }
+            runOnUiThread {
+                result
+                    .onSuccess { setStatus("Sent to ${d.name}'s clipboard", Tone.OK) }
+                    .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
+            }
+        }
+    }
+
     // ---------- discovery ----------
     private fun startDiscoveryIfAllowed() {
         if (Build.VERSION.SDK_INT < 34) return
@@ -165,6 +191,10 @@ class MainActivity : AppCompatActivity() {
             addView(deviceLabel, ui.params(topDp = 16))
             addView(deviceSub, ui.params())
             addView(statusView, ui.params(topDp = 12))
+            addView(
+                ui.button("Send clipboard to laptop", ButtonStyle.SECONDARY) { sendClipboard() },
+                ui.params(topDp = 16)
+            )
         }
 
         deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
