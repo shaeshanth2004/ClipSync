@@ -110,6 +110,16 @@ class ClipSyncClient(private val store: DeviceStore) {
 
     @Volatile private var pairingConn: Conn? = null
 
+    fun sendClipboard(d: PairedDevice, text: String) {
+        authenticated(d) { c ->
+            c.send(JSONObject().put("type", "clipboard").put("text", text))
+            val r = c.read()
+            if (r.optString("type") != "clipboard_ok") {
+                throw IOException(r.optString("reason", "the laptop did not accept the text"))
+            }
+        }
+    }
+
     fun cancelPairing() {
         pairingConn?.close()
     }
