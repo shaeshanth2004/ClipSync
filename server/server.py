@@ -1,10 +1,16 @@
-import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, socket, ssl, struct, subprocess, time
+import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, signal, socket, ssl, struct, subprocess, time
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CERT = os.path.join(BASE_DIR, "cert.pem")
-KEY = os.path.join(BASE_DIR, "key.pem")
-DB_PATH = os.path.join(BASE_DIR, "paired.json")
+# Keep mutable keys and paired-device state outside the extension install folder
+# so extension updates never wipe pairings or trigger "identity changed".
+DATA_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"),
+    "clipsync",
+)
+CERT = os.path.join(DATA_DIR, "cert.pem")
+KEY = os.path.join(DATA_DIR, "key.pem")
+DB_PATH = os.path.join(DATA_DIR, "paired.json")
 
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/clipsync-{os.getuid()}"
 SOCK_PATH = os.path.join(RUNTIME_DIR, "clipsync.sock")
@@ -76,7 +82,12 @@ def load_db():
     except FileNotFoundError:
         return {}
 
+def ensure_data_dir():
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    os.chmod(DATA_DIR, 0o700)
+
 def save_db(db):
+    ensure_data_dir()
     tmp = DB_PATH + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -332,6 +343,10 @@ async def handle(reader, writer):
                     break
                 await session.send({"type": "pong"})
             elif kind == "hello":
+                if device_id not in load_db():
+                    await session.send({"type": "auth_failed"})
+                    print(f"closing revoked session for {device_id[:8]}")
+                    break
                 await session.send({"type": "hello_ack", "version": 1, "name": SERVER_NAME})
             elif kind == "clipboard":
                 if device_id not in load_db():
@@ -466,15 +481,36 @@ async def main(open_pairing):
     server = await asyncio.start_server(handle, "0.0.0.0", PORT, ssl=ctx)
     local_server = await start_local_server()
     print(f"listening (TLS) on 0.0.0.0:{PORT}")
+    print(f"server name: {SERVER_NAME}")
     print("fingerprint:", pretty(SERVER_FP))
+
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    # Python does not turn SIGTERM into KeyboardInterrupt/CancelledError, so without
+    # a handler the finally block below would be skipped and avahi-publish-service leaked.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
 
     advertiser = start_advertising()
     try:
         async with server:
-            await server.serve_forever()
+            await stop_event.wait()
     finally:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.remove_signal_handler(sig)
+            except NotImplementedError:
+                pass
         if advertiser:
             advertiser.terminate()
+            try:
+                advertiser.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                advertiser.kill()
+                advertiser.wait(timeout=2)
         local_server.close()
         await local_server.wait_closed()
         try:
@@ -487,8 +523,37 @@ async def main(open_pairing):
             sessions.clear()
 
 
+def _copy_private(src, dst):
+    with open(src, "rb") as f_in:
+        data = f_in.read()
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f_out:
+        f_out.write(data)
+
+
+def _migrate_legacy_data():
+    """Copy existing cert/key/paired.json from BASE_DIR into DATA_DIR once."""
+    if os.path.abspath(BASE_DIR) == os.path.abspath(DATA_DIR):
+        return
+    if os.path.exists(CERT) or os.path.exists(KEY):
+        return
+    old_cert = os.path.join(BASE_DIR, "cert.pem")
+    old_key = os.path.join(BASE_DIR, "key.pem")
+    if not (os.path.exists(old_cert) and os.path.exists(old_key)):
+        return
+    ensure_data_dir()
+    _copy_private(old_cert, CERT)
+    _copy_private(old_key, KEY)
+    old_db = os.path.join(BASE_DIR, "paired.json")
+    if os.path.exists(old_db) and not os.path.exists(DB_PATH):
+        _copy_private(old_db, DB_PATH)
+    print(f"migrated existing identity and pairings to {DATA_DIR}")
+
+
 def ensure_identity():
-    """Create cert.pem / key.pem on first run."""
+    """Create cert.pem / key.pem on first run inside DATA_DIR."""
+    ensure_data_dir()
+    _migrate_legacy_data()
     have_cert, have_key = os.path.exists(CERT), os.path.exists(KEY)
     if have_cert and have_key:
         return
