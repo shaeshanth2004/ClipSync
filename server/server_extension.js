@@ -105,6 +105,7 @@ export default class ClipSyncExtension extends Extension {
         this._destroyed = false;
         this._cancellable = new Gio.Cancellable();
         this._timers = new Set();
+        this._sleepResolvers = new Set();
 
         const runtime = GLib.getenv('XDG_RUNTIME_DIR') || `/tmp/clipsync-${getUid()}`;
         this._sockPath = GLib.build_filenamev([runtime, 'clipsync.sock']);
@@ -152,10 +153,14 @@ export default class ClipSyncExtension extends Extension {
         this._destroyed = true;
         if (this._selection && this._ownerId)
             this._selection.disconnect(this._ownerId);
+        this._ownerId = 0;
         this._selection = null;
         for (const id of this._timers)
             GLib.source_remove(id);
         this._timers.clear();
+        for (const entry of this._sleepResolvers)
+            entry.resolve();
+        this._sleepResolvers.clear();
         this._cancellable?.cancel();
         this._closeDialog('_pairDialog');
         this._closeDialog('_deviceDialog');
@@ -163,13 +168,12 @@ export default class ClipSyncExtension extends Extension {
         this._dropPairNote();
         if (this._proc) {
             this._stopping = true;
-            try {
-                this._proc.send_signal(15);
-            } catch (e) {
-                // already gone
-            }
+            this._terminateProc(this._proc);
             this._proc = null;
         }
+        this._lastSent = '';
+        this._lastStderr = '';
+        this._logs = [];
         this._indicator?.destroy();
         this._indicator = null;
         this._cancellable = null;
@@ -191,6 +195,38 @@ export default class ClipSyncExtension extends Extension {
         if (id && this._timers.delete(id))
             GLib.source_remove(id);
         return 0;
+    }
+
+    _sleep(ms) {
+        return new Promise(resolve => {
+            if (this._destroyed) {
+                resolve();
+                return;
+            }
+            const entry = {resolve, id: 0};
+            entry.id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+                this._timers.delete(entry.id);
+                this._sleepResolvers.delete(entry);
+                resolve();
+                return GLib.SOURCE_REMOVE;
+            });
+            this._timers.add(entry.id);
+            this._sleepResolvers.add(entry);
+        });
+    }
+
+    _terminateProc(proc) {
+        // Close stdin first so server.py exits promptly even if waiting at input().
+        try {
+            proc.get_stdin_pipe()?.close_async(GLib.PRIORITY_DEFAULT, null, null);
+        } catch (e) {
+            // ignore
+        }
+        try {
+            proc.send_signal(15);
+        } catch (e) {
+            // already gone
+        }
     }
 
     _notify(text) {
@@ -242,12 +278,13 @@ export default class ClipSyncExtension extends Extension {
     async _request(obj) {
         if (this._destroyed)
             throw new Error('extension disabled');
+        const parent = this._cancellable;
         const cancellable = new Gio.Cancellable();
+        const parentId = parent ? parent.connect(() => cancellable.cancel()) : 0;
         let timedOut = false;
-        const timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 4000, () => {
+        const timer = this._timeout(4000, () => {
             timedOut = true;
             cancellable.cancel();
-            return GLib.SOURCE_REMOVE;
         });
         let conn = null;
         try {
@@ -266,8 +303,9 @@ export default class ClipSyncExtension extends Extension {
                 throw new Error('server did not answer in time');
             throw e;
         } finally {
-            if (!timedOut)
-                GLib.source_remove(timer);
+            this._clear(timer);
+            if (parentId && parent)
+                parent.disconnect(parentId);
             try {
                 conn?.close(null);
             } catch (e) {
@@ -301,6 +339,8 @@ export default class ClipSyncExtension extends Extension {
 
         if (GLib.file_test(this._sockPath, GLib.FileTest.EXISTS)) {
             if (await this._socketAlive()) {
+                if (this._destroyed)
+                    return;
                 // Someone else already runs the server: use it, do not start a second one.
                 this._state = 'external';
                 this._log('using a server that is already running');
@@ -308,12 +348,10 @@ export default class ClipSyncExtension extends Extension {
                 this._update();
                 return;
             }
-            try {
-                Gio.File.new_for_path(this._sockPath).delete(null);
-                this._log('removed stale control socket');
-            } catch (e) {
-                // ignore
-            }
+            if (this._destroyed || this._proc)
+                return;
+            // Avoid sync file deletion on the Shell main thread; server.py unlinks stale sockets itself.
+            this._log('stale control socket found; server.py will replace it');
         }
 
         try {
@@ -392,11 +430,7 @@ export default class ClipSyncExtension extends Extension {
             return;
         }
         this._stopping = true;
-        try {
-            proc.send_signal(15);
-        } catch (e) {
-            // already gone
-        }
+        this._terminateProc(proc);
     }
 
     async _restart(extraArgs = []) {
@@ -407,15 +441,15 @@ export default class ClipSyncExtension extends Extension {
         if (this._proc) {
             const proc = this._proc;
             this._stopping = true;
-            try {
-                proc.send_signal(15);
-            } catch (e) {
-                // ignore
-            }
-            for (let i = 0; i < 30 && this._proc === proc; i++)
-                await new Promise(r => this._timeout(100, r));
+            this._terminateProc(proc);
+            for (let i = 0; i < 30 && this._proc === proc && !this._destroyed; i++)
+                await this._sleep(100);
         }
-        await new Promise(r => this._timeout(450, r));
+        if (this._destroyed)
+            return;
+        await this._sleep(450);
+        if (this._destroyed)
+            return;
         this._error = null;
         await this._start(extraArgs);
     }
@@ -592,15 +626,22 @@ export default class ClipSyncExtension extends Extension {
         await this._restart(['--pair']);
     }
 
-    _answerPairing(yes) {
-        try {
-            this._proc?.get_stdin_pipe().write_all(new TextEncoder().encode(yes ? 'y\n' : 'n\n'), null);
-        } catch (e) {
-            this._setError(`Could not answer the pairing question: ${e.message}`);
-        }
-        // The question is answered either way: remove the dialog and the code notification.
+    async _answerPairing(yes) {
+        const pipe = this._proc?.get_stdin_pipe();
+        // Close the question UI right away either way.
         this._closeDialog('_pairDialog');
         this._dropPairNote();
+        if (!pipe)
+            return;
+        try {
+            const data = new TextEncoder().encode(yes ? 'y\n' : 'n\n');
+            let off = 0;
+            while (off < data.length)
+                off += await writeBytes(pipe, data.subarray(off), this._cancellable);
+        } catch (e) {
+            if (!isCancelled(e) && !this._destroyed)
+                this._setError(`Could not answer the pairing question: ${e.message}`);
+        }
     }
 
     _openPairDialog() {
