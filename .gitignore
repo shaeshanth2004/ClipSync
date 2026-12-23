@@ -15,3 +15,8 @@
 local.properties
 cert.pem
 key.pem
+paired.json
+client_state.json
+__pycache__/
+*.pyc
+*.shell-extension.zip
