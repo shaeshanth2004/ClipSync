@@ -1,4 +1,4 @@
-import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, socket, ssl, struct, subprocess, time
+import argparse, asyncio, hashlib, hmac, json, os, secrets, shutil, signal, socket, ssl, struct, subprocess, time
 from datetime import datetime, timezone
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -484,13 +484,33 @@ async def main(open_pairing):
     print(f"server name: {SERVER_NAME}")
     print("fingerprint:", pretty(SERVER_FP))
 
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    # Python does not turn SIGTERM into KeyboardInterrupt/CancelledError, so without
+    # a handler the finally block below would be skipped and avahi-publish-service leaked.
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            pass
+
     advertiser = start_advertising()
     try:
         async with server:
-            await server.serve_forever()
+            await stop_event.wait()
     finally:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.remove_signal_handler(sig)
+            except NotImplementedError:
+                pass
         if advertiser:
             advertiser.terminate()
+            try:
+                advertiser.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                advertiser.kill()
+                advertiser.wait(timeout=2)
         local_server.close()
         await local_server.wait_closed()
         try:
