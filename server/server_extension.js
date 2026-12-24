@@ -785,14 +785,19 @@ export default class ClipSyncExtension extends Extension {
             return;
         this._indicator.menu.close();
         const dialog = new ModalDialog.ModalDialog({styleClass: 'clipsync-pair-dialog', destroyOnClose: true});
-        const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style: 'spacing: 10px; min-width: 340px;'});
+        const box = new St.BoxLayout({orientation: Clutter.Orientation.VERTICAL, style: 'spacing: 10px; min-width: 360px;'});
         box.add_child(new St.Label({text: 'Pair new phone', x_align: Clutter.ActorAlign.CENTER, style: 'font-weight: bold; font-size: 14pt;'}));
         box.add_child(new St.Label({text: this._pair.name ?? 'Phone', x_align: Clutter.ActorAlign.CENTER}));
-        box.add_child(new St.Label({
+        // Disable Pango ellipsizing and avoid CSS letter-spacing so the 6th digit is never truncated as "XXX XX…".
+        const codeLabel = new St.Label({
             text: this._pair.code ?? '',
             x_align: Clutter.ActorAlign.CENTER,
-            style: 'font-family: monospace; font-size: 32px; font-weight: bold; letter-spacing: 4px; padding: 8px 0;',
-        }));
+            x_expand: true,
+            style: 'font-family: monospace; font-size: 32px; font-weight: bold; padding: 8px 16px;',
+        });
+        codeLabel.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        codeLabel.clutter_text.line_wrap = false;
+        box.add_child(codeLabel);
         box.add_child(new St.Label({text: 'Click Match — Pair if this code matches the one on your phone.', x_align: Clutter.ActorAlign.CENTER}));
         dialog.contentLayout.add_child(box);
         dialog.setButtons([
@@ -908,6 +913,7 @@ export default class ClipSyncExtension extends Extension {
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
         this._icon = new St.Icon({icon_name: 'phone-symbolic', style_class: 'system-status-icon'});
         this._label = new St.Label({y_align: Clutter.ActorAlign.CENTER, visible: false, style: 'margin-left: 4px;'});
+        this._label.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
         box.add_child(this._icon);
         box.add_child(this._label);
         this._indicator.add_child(box);

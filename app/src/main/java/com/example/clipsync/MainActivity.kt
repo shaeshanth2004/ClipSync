@@ -215,6 +215,7 @@ class MainActivity : AppCompatActivity() {
                         val msg = if (totalFiles == 1) "Sent $lastSaved to ${d.name}"
                         else "Sent $totalFiles files to ${d.name}"
                         setStatus(msg, Tone.OK)
+                        ClipSyncService.notifyFileSent(appCtx, msg)
                     }
                     .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
             }
@@ -305,7 +306,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         nearbyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        ipInput = ui.input("Laptop IP, e.g. 192.168.1.7")
+        ipInput = ui.input("Laptop IP, e.g. 192.168.xx.xx")
         pairBtn = ui.button("Pair new laptop") { startPairing() }
         cancelBtn = ui.button("Cancel", ButtonStyle.SECONDARY) {
             pairingCancelled = true

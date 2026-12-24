@@ -101,8 +101,10 @@ class ShareActivity : Activity() {
                 for (uri in uris) {
                     lastSaved = client.sendFile(device, appCtx, uri)
                 }
-                if (count == 1) "Sent $lastSaved to ${device.name}"
+                val summary = if (count == 1) "Sent $lastSaved to ${device.name}"
                 else "Sent $count files to ${device.name}"
+                ClipSyncService.notifyFileSent(appCtx, summary)
+                summary
             } catch (e: Exception) {
                 "Couldn't send: ${friendly(e)}"
             }

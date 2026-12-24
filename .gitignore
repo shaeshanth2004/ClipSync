@@ -7,6 +7,7 @@
 /.idea/workspace.xml
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
+/.idea/deploymentTargetSelector.xml
 .DS_Store
 /build
 /captures
@@ -20,3 +21,8 @@ client_state.json
 __pycache__/
 *.pyc
 *.shell-extension.zip
+*.jks
+*.keystore
+*.p12
+*.apk
+app/release/
