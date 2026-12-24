@@ -129,6 +129,96 @@ async def send_file(path):
         w.close()
 
 
+async def pull_file(st, offer):
+    transfer_id = offer.get("id", "")
+    r, w, _ = await connect(pinned=st["fp"])
+    try:
+        await send(w, {
+            "type": "auth",
+            "role": "transfer",
+            "device_id": st["device_id"],
+            "secret": st["secret"],
+        })
+        resp = await read_msg(r)
+        if resp.get("type") != "auth_ok":
+            print("[file] auth failed:", resp)
+            return
+
+        await send(w, {"type": "file_pull", "id": transfer_id})
+        meta = await read_msg(r)
+        if meta.get("type") != "file_data":
+            print("[file] pull refused:", meta)
+            return
+
+        name = os.path.basename(str(meta.get("name", "file"))) or "file"
+        size = int(meta["size"])
+        out_dir = os.path.abspath("received")
+        os.makedirs(out_dir, exist_ok=True)
+        part_path = os.path.join(out_dir, f".{transfer_id}.part")
+        dest_path = os.path.join(out_dir, name)
+        hasher = hashlib.sha256()
+        remaining = size
+        try:
+            with open(part_path, "wb") as f:
+                while remaining > 0:
+                    chunk = await r.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        raise IOError("connection closed early")
+                    f.write(chunk)
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+
+            done = await read_msg(r)
+            if done.get("type") != "file_done" or done.get("sha256", "").lower() != hasher.hexdigest():
+                print(f"[file] checksum mismatch for {name}")
+                return
+            os.replace(part_path, dest_path)
+            part_path = None
+            await send(w, {"type": "file_ok", "id": transfer_id})
+            print(f"[file] saved {dest_path} ({size} bytes)")
+        finally:
+            if part_path and os.path.exists(part_path):
+                os.unlink(part_path)
+    finally:
+        w.close()
+
+
+async def listen():
+    st = json.load(open(STATE))
+    r, w, _ = await connect(pinned=st["fp"])
+    await send(w, {"type": "auth", "device_id": st["device_id"], "secret": st["secret"]})
+    resp = await read_msg(r)
+    print(resp)
+    if resp.get("type") != "auth_ok":
+        w.close()
+        return
+
+    async def pinger():
+        while True:
+            await asyncio.sleep(15)
+            await send(w, {"type": "ping"})
+
+    ping_task = asyncio.create_task(pinger())
+    print("listening for clipboard pushes and file offers (Ctrl+C to stop)...")
+    try:
+        while True:
+            msg = await read_msg(r)
+            kind = msg.get("type")
+            if kind == "pong":
+                continue
+            elif kind == "clipboard":
+                txt = msg.get("text", "")
+                print(f"[clipboard] ({len(txt)} chars): {txt[:80]!r}")
+            elif kind == "file_offer":
+                print(f"[file_offer] {msg.get('name')} ({msg.get('size')} bytes)")
+                asyncio.create_task(pull_file(st, msg))
+            else:
+                print("[msg]", msg)
+    finally:
+        ping_task.cancel()
+        w.close()
+
+
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
 if cmd == "pair":
     asyncio.run(pair())
@@ -138,5 +228,10 @@ elif cmd == "clipboard" and len(sys.argv) >= 3:
     asyncio.run(session("clipboard", " ".join(sys.argv[2:])))
 elif cmd == "send-file" and len(sys.argv) == 3:
     asyncio.run(send_file(sys.argv[2]))
+elif cmd == "listen":
+    try:
+        asyncio.run(listen())
+    except KeyboardInterrupt:
+        pass
 else:
-    print("usage: python3 test_client.py pair|hello|forget|clipboard <text>|send-file <path>")
+    print("usage: python3 test_client.py pair|hello|forget|clipboard <text>|send-file <path>|listen")
