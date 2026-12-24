@@ -1,5 +1,10 @@
 package com.example.clipsync
 
+import android.Manifest
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -9,6 +14,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
@@ -17,10 +23,10 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.net.SocketTimeoutException
-import kotlin.concurrent.thread
-import kotlin.math.max
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var deviceSub: TextView
     private lateinit var statusView: TextView
     private lateinit var deviceList: LinearLayout
+    private lateinit var nearbyList: LinearLayout
     private lateinit var pairCard: LinearLayout
     private lateinit var ipInput: EditText
     private lateinit var pairBtn: TextView
@@ -45,31 +52,215 @@ class MainActivity : AppCompatActivity() {
     private lateinit var codeView: TextView
     private lateinit var pairHint: TextView
 
+    private var discovery: Discovery? = null
+    private var nearby: List<FoundLaptop> = emptyList()
+
     @Volatile private var pairingCancelled = false
     private var pairing = false
+    @Volatile private var sendingFile = false
+
+    private val sessionListener: (SessionSnapshot) -> Unit = { snap ->
+        applySessionUi(snap, updateStatus = true)
+    }
+
+    // Request local-network access (Android 17+) and notification display (Android 13+)
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            if (results[localNetPermission] == true) startDiscoveryIfAllowed()
+        }
+
+    private val filePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) sendFiles(uris)
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Dark mode makes dialogs match the dark blue theme
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_YES)
         super.onCreate(savedInstanceState)
         supportActionBar?.hide()
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false      // light icons on the dark background
+            isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
         }
 
-        if (Build.VERSION.SDK_INT >= 37) {
-            requestPermissions(arrayOf(localNetPermission), 1)
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 37 &&
+            checkSelfPermission(localNetPermission) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(localNetPermission)
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
         }
 
         ui = UiKit(this)
-        store = DeviceStore(this)          // creates this phone's device ID on first launch
+        store = DeviceStore(this)
         client = ClipSyncClient(store)
 
         buildUi()
         render()
+    }
+
+    override fun onStart() {
+        super.onStart()
+        ClipSyncService.addListener(sessionListener)
+        applySessionUi(ClipSyncService.snapshot(), updateStatus = true)
+        startDiscoveryIfAllowed()
+    }
+
+    override fun onStop() {
+        ClipSyncService.removeListener(sessionListener)
+        discovery?.stop()
+        super.onStop()
+    }
+
+    // Reads the phone's clipboard (allowed while the app is on screen) and sends it.
+    // Uses the persistent session if connected, otherwise falls back to a one-shot connection.
+    private fun sendClipboard() {
+        val d = store.selected()
+        if (d == null) {
+            setStatus("Pair a laptop first", Tone.ERROR)
+            return
+        }
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val desc = cm.primaryClipDescription
+        if (Build.VERSION.SDK_INT >= 33 &&
+            desc?.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE) == true
+        ) {
+            setStatus("Skipped: clipboard is marked sensitive", Tone.NEUTRAL)
+            return
+        }
+        val text = cm.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrEmpty()) {
+            setStatus("The phone's clipboard is empty", Tone.NEUTRAL)
+            return
+        }
+        if (text.length > MAX_CLIPBOARD_CHARS) {
+            setStatus("Text is too long (max 200,000 characters)", Tone.ERROR)
+            return
+        }
+
+        setStatus("Sending to ${d.name}…", Tone.NEUTRAL)
+        val sentLive = ClipSyncService.sendClipboard(d.fp, text) { result ->
+            result
+                .onSuccess { setStatus("Sent to ${d.name}'s clipboard", Tone.OK) }
+                .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
+        }
+        if (sentLive) return
+
+        thread {
+            val result = runCatching { client.sendClipboard(d, text) }
+            runOnUiThread {
+                result
+                    .onSuccess { setStatus("Sent to ${d.name}'s clipboard", Tone.OK) }
+                    .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
+            }
+        }
+    }
+
+    private fun pickFilesToSend() {
+        if (store.selected() == null) {
+            setStatus("Pair a laptop first", Tone.ERROR)
+            return
+        }
+        if (sendingFile) {
+            setStatus("A file transfer is already in progress", Tone.NEUTRAL)
+            return
+        }
+        filePickerLauncher.launch(arrayOf("*/*"))
+    }
+
+    private fun sendFiles(uris: List<Uri>) {
+        val d = store.selected()
+        if (d == null) {
+            setStatus("Pair a laptop first", Tone.ERROR)
+            return
+        }
+        if (sendingFile) return
+        sendingFile = true
+
+        val appCtx = applicationContext
+        val totalFiles = uris.size
+        setStatus(
+            if (totalFiles == 1) "Sending file to ${d.name}…"
+            else "Sending $totalFiles files to ${d.name}…",
+            Tone.NEUTRAL
+        )
+
+        thread(name = "ClipSyncFileUpload") {
+            var lastSaved = ""
+            val result = runCatching {
+                uris.forEachIndexed { index, uri ->
+                    val prefix = if (totalFiles > 1) "(${index + 1}/$totalFiles) " else ""
+                    lastSaved = client.sendFile(d, appCtx, uri) { sent, total ->
+                        val pct = if (total > 0) ((sent * 100) / total).toInt() else 100
+                        runOnUiThread {
+                            setStatus("Sending ${prefix}to ${d.name}… $pct%", Tone.NEUTRAL)
+                        }
+                    }
+                }
+            }
+            sendingFile = false
+            runOnUiThread {
+                result
+                    .onSuccess {
+                        val msg = if (totalFiles == 1) "Sent $lastSaved to ${d.name}"
+                        else "Sent $totalFiles files to ${d.name}"
+                        setStatus(msg, Tone.OK)
+                        ClipSyncService.notifyFileSent(appCtx, msg)
+                    }
+                    .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
+            }
+        }
+    }
+
+    // ---------- discovery ----------
+    private fun startDiscoveryIfAllowed() {
+        if (Build.VERSION.SDK_INT < 34) return
+        val allowed = Build.VERSION.SDK_INT < 37 ||
+                checkSelfPermission(localNetPermission) == PackageManager.PERMISSION_GRANTED
+        if (!allowed) return
+        val d = discovery ?: Discovery(this) { list -> onFound(list) }.also { discovery = it }
+        d.start()
+    }
+
+    private fun onFound(list: List<FoundLaptop>) {
+        nearby = list
+        var changed = false
+        for (f in list) {
+            if (f.fpPrefix.isEmpty()) continue
+            val d = store.list().firstOrNull { it.fp.startsWith(f.fpPrefix) } ?: continue
+            if (d.ip != f.ip) {
+                store.updateIp(d.fp, f.ip)
+                changed = true
+            }
+        }
+        if (changed) render() else renderNearby()
+    }
+
+    private fun renderNearby() {
+        nearbyList.removeAllViews()
+        val pairedFps = store.list().map { it.fp }
+        val fresh = nearby.filter { f ->
+            f.fpPrefix.isEmpty() || pairedFps.none { it.startsWith(f.fpPrefix) }
+        }
+        if (fresh.isEmpty()) {
+            val msg = if (Build.VERSION.SDK_INT >= 34) "Looking for laptops running the server…"
+            else "Discovery needs Android 14 or newer"
+            nearbyList.addView(ui.caption(msg), ui.params(topDp = 6))
+            return
+        }
+        for (f in fresh) {
+            nearbyList.addView(ui.nearbyRow(f.name, f.ip) { startPairing(f.ip) })
+        }
     }
 
     // ---------- layout ----------
@@ -98,6 +289,14 @@ class MainActivity : AppCompatActivity() {
             addView(deviceLabel, ui.params(topDp = 16))
             addView(deviceSub, ui.params())
             addView(statusView, ui.params(topDp = 12))
+            addView(
+                ui.button("Send clipboard to laptop", ButtonStyle.SECONDARY) { sendClipboard() },
+                ui.params(topDp = 16)
+            )
+            addView(
+                ui.button("Send file to laptop", ButtonStyle.SECONDARY) { pickFilesToSend() },
+                ui.params(topDp = 10)
+            )
         }
 
         deviceList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -106,7 +305,8 @@ class MainActivity : AppCompatActivity() {
             addView(deviceList)
         }
 
-        ipInput = ui.input("Laptop IP, e.g. 192.168.1.7")
+        nearbyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        ipInput = ui.input("Laptop IP, e.g. 192.168.xx.xx")
         pairBtn = ui.button("Pair new laptop") { startPairing() }
         cancelBtn = ui.button("Cancel", ButtonStyle.SECONDARY) {
             pairingCancelled = true
@@ -124,7 +324,10 @@ class MainActivity : AppCompatActivity() {
         pairCard = ui.card().apply {
             addView(ui.sectionLabel("Add a laptop"))
             addView(ui.caption("On the laptop run:  python3 server.py --pair"), ui.params(topDp = 6))
-            addView(ipInput, ui.params(topDp = 12))
+            addView(ui.caption("Nearby laptops"), ui.params(topDp = 14))
+            addView(nearbyList)
+            addView(ui.caption("Or enter an IP address"), ui.params(topDp = 14))
+            addView(ipInput, ui.params(topDp = 6))
             addView(pairBtn, ui.params(topDp = 12))
             addView(cancelBtn, ui.params(topDp = 8))
             addView(codeView, ui.params(topDp = 12))
@@ -145,7 +348,6 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(scroll)
 
-        // Keep content clear of the status bar, navigation bar and keyboard
         val pad = ui.dp(20)
         content.setPadding(pad, pad, pad, pad)
         ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, insets ->
@@ -176,6 +378,12 @@ class MainActivity : AppCompatActivity() {
                     d, d.fp == sel?.fp,
                     onSelect = {
                         store.selectedFp = d.fp
+                        val snap = ClipSyncService.snapshot()
+                        if (snap.deviceFp != null && snap.deviceFp != d.fp &&
+                            snap.status != SessionStatus.DISCONNECTED
+                        ) {
+                            ClipSyncService.stop(this)
+                        }
                         setStatus("", Tone.NEUTRAL)
                         render()
                     },
@@ -184,14 +392,49 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
+        applySessionUi(ClipSyncService.snapshot(), updateStatus = false)
+        renderNearby()
+    }
+
+    private fun applySessionUi(snap: SessionSnapshot, updateStatus: Boolean) {
+        val sel = store.selected()
         if (sel == null) {
             connectButton.setState(ConnState.NO_DEVICE)
             deviceLabel.text = "No laptop paired"
             deviceSub.text = "Tap the button to pair one"
-        } else {
+            return
+        }
+        deviceLabel.text = sel.name
+        deviceSub.text = sel.ip
+
+        if (snap.deviceFp != null && snap.deviceFp != sel.fp &&
+            snap.status != SessionStatus.DISCONNECTED
+        ) {
             connectButton.setState(ConnState.IDLE)
-            deviceLabel.text = sel.name
-            deviceSub.text = sel.ip
+            return
+        }
+
+        when (snap.status) {
+            SessionStatus.DISCONNECTED -> connectButton.setState(ConnState.IDLE)
+            SessionStatus.CONNECTING, SessionStatus.RECONNECTING -> {
+                connectButton.setState(ConnState.CONNECTING)
+                if (updateStatus && snap.message.isNotEmpty()) {
+                    setStatus(snap.message, Tone.NEUTRAL)
+                }
+            }
+            SessionStatus.CONNECTED -> {
+                // Stays green for as long as the background session is alive
+                connectButton.setState(ConnState.CONNECTED)
+                if (updateStatus && snap.message.isNotEmpty()) {
+                    setStatus(snap.message, Tone.OK)
+                }
+            }
+            SessionStatus.ERROR -> {
+                connectButton.setState(ConnState.ERROR)
+                if (updateStatus && snap.message.isNotEmpty()) {
+                    setStatus(snap.message, Tone.ERROR)
+                }
+            }
         }
     }
 
@@ -210,39 +453,38 @@ class MainActivity : AppCompatActivity() {
     private fun onCircleTapped() {
         if (pairing) return
         val d = store.selected()
-        if (d == null) focusPairing() else connectTo(d)
+        if (d == null) {
+            focusPairing()
+            return
+        }
+        val snap = ClipSyncService.snapshot()
+        val activeForSelected = snap.deviceFp == d.fp && (
+                snap.status == SessionStatus.CONNECTED ||
+                        snap.status == SessionStatus.CONNECTING ||
+                        snap.status == SessionStatus.RECONNECTING
+                )
+        if (activeForSelected) {
+            ClipSyncService.stop(this)
+            setStatus("Disconnected from ${d.name}", Tone.NEUTRAL)
+        } else {
+            ClipSyncService.start(this)
+        }
     }
 
     private fun focusPairing() {
         scroll.post { scroll.smoothScrollTo(0, pairCard.top) }
-        ipInput.requestFocus()
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .showSoftInput(ipInput, InputMethodManager.SHOW_IMPLICIT)
-    }
-
-    private fun connectTo(d: PairedDevice) {
-        connectButton.setState(ConnState.CONNECTING)
-        setStatus("Connecting to ${d.name}…", Tone.NEUTRAL)
-        thread {
-            val result = runCatching { client.hello(d) }
-            runOnUiThread {
-                result
-                    .onSuccess { msg ->
-                        connectButton.setState(ConnState.CONNECTED, autoResetMs = 4000)
-                        setStatus(msg, Tone.OK)
-                    }
-                    .onFailure { e ->
-                        connectButton.setState(ConnState.ERROR)
-                        setStatus(describe(e), Tone.ERROR)
-                    }
-            }
+        if (nearby.isEmpty()) {
+            ipInput.requestFocus()
+            (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(ipInput, InputMethodManager.SHOW_IMPLICIT)
         }
     }
 
     // ---------- pairing ----------
-    private fun startPairing() {
+    private fun startPairing(ipOverride: String? = null) {
         if (pairing) return
-        val ip = ipInput.text.toString().trim()
+        if (ipOverride != null) ipInput.setText(ipOverride)
+        val ip = (ipOverride ?: ipInput.text.toString()).trim()
         if (ip.isEmpty()) {
             setStatus("Enter the laptop's IP first", Tone.ERROR)
             scroll.post { scroll.smoothScrollTo(0, 0) }
@@ -261,7 +503,7 @@ class MainActivity : AppCompatActivity() {
                         pairHint.text = "Compare this code with the one on your laptop."
                         pairHint.visibility = View.VISIBLE
                     }
-                    val matches = askCodeMatches(code)   // blocks this worker thread
+                    val matches = askCodeMatches(code)
                     runOnUiThread {
                         pairHint.text = if (matches) "Now type y on the laptop to finish pairing."
                         else "Cancelling…"
@@ -285,30 +527,11 @@ class MainActivity : AppCompatActivity() {
                         if (pairingCancelled) setStatus("Pairing cancelled", Tone.NEUTRAL)
                         else setStatus(describe(e), Tone.ERROR)
                     }
-                scroll.post { scroll.smoothScrollTo(0, 0) }   // bring the status into view
+                scroll.post { scroll.smoothScrollTo(0, 0) }
             }
         }
     }
-    private fun setPairingUi(on: Boolean) {
-        pairing = on
-        pairBtn.isEnabled = !on
-        pairBtn.alpha = if (on) 0.5f else 1f
-        ipInput.isEnabled = !on
-        cancelBtn.visibility = if (on) View.VISIBLE else View.GONE
-        connectButton.alpha = if (on) 0.4f else 1f
-    }
 
-    // ---------- forget ----------
-    private fun confirmForget(d: PairedDevice) {
-        AlertDialog.Builder(this)
-            .setTitle("Forget ${d.name}?")
-            .setMessage("This phone will be removed from the laptop too. You'll need to pair again.")
-            .setPositiveButton("Forget") { _, _ -> forget(d) }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    // Shows the code in a dialog and waits (on the calling worker thread) for Yes / No
     private fun askCodeMatches(code: String): Boolean {
         val answer = CompletableFuture<Boolean>()
         runOnUiThread {
@@ -336,14 +559,37 @@ class MainActivity : AppCompatActivity() {
         }
         return try {
             answer.get(80, TimeUnit.SECONDS)
-        } catch (e: Exception) {
-            false   // no answer in time counts as "no"
+        } catch (_: Exception) {
+            false
         }
+    }
+
+    private fun setPairingUi(on: Boolean) {
+        pairing = on
+        pairBtn.isEnabled = !on
+        pairBtn.alpha = if (on) 0.5f else 1f
+        ipInput.isEnabled = !on
+        cancelBtn.visibility = if (on) View.VISIBLE else View.GONE
+        connectButton.alpha = if (on) 0.4f else 1f
+    }
+
+    // ---------- forget ----------
+    private fun confirmForget(d: PairedDevice) {
+        AlertDialog.Builder(this)
+            .setTitle("Forget ${d.name}?")
+            .setMessage("This phone will be removed from the laptop too. You'll need to pair again.")
+            .setPositiveButton("Forget") { _, _ -> forget(d) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun forget(d: PairedDevice) {
         setStatus("Forgetting ${d.name}…", Tone.NEUTRAL)
+        val wasActive = ClipSyncService.snapshot().deviceFp == d.fp
+        if (wasActive) ClipSyncService.stop(this)
+
         thread {
+            if (wasActive) Thread.sleep(200)
             try {
                 client.forgetOnLaptop(d)
                 store.remove(d)
@@ -351,8 +597,7 @@ class MainActivity : AppCompatActivity() {
                     setStatus("Forgot ${d.name} (removed on the laptop too)", Tone.OK)
                     render()
                 }
-            } catch (e: AuthRejectedException) {
-                // The laptop already dropped this phone (e.g. --revoke): clean up here
+            } catch (_: AuthRejectedException) {
                 store.remove(d)
                 runOnUiThread {
                     setStatus("The laptop had already removed this phone. Forgotten.", Tone.NEUTRAL)
@@ -387,11 +632,11 @@ class MainActivity : AppCompatActivity() {
                     "is impersonating it. Forget it and pair again only if you trust the network."
         is AuthRejectedException ->
             "The laptop no longer recognizes this phone. Forget it and pair again."
-        is SocketTimeoutException ->
-            "Timed out. Is the laptop on, on the same Wi-Fi, and running the server?"
         is CodeRejectedException ->
             "Nothing was paired because you said the codes don't match. If they should have " +
                     "matched, someone on the network may be interfering."
+        is SocketTimeoutException ->
+            "Timed out. Is the laptop on, on the same Wi-Fi, and running the server?"
         else -> "Failed: ${e.message}"
     }
 }

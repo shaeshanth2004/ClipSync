@@ -1,234 +1,214 @@
 # ClipSync
 
-A small, from-scratch "Phone Link" alternative for connecting a **Linux laptop** and an **Android phone** (tested on a Samsung S24+). Built as a learning project, so it uses its own protocol instead of reusing KDE Connect.
+A lightweight, from-scratch local **Linux ↔ Android** companion app for **clipboard sync** and **file transfer** over your own Wi-Fi network — no cloud, no account, and its own encrypted protocol built with Python's standard library, a GNOME Shell 50 extension, and native Kotlin.
 
-**Goals (in order):**
-1. Clipboard sync between Linux and Android
-2. Local file transfer
-3. Wi-Fi first, Bluetooth as a later fallback
+- **GNOME Shell Extension:** _[Install on extensions.gnome.org (link coming soon)](https://extensions.gnome.org/)_ <!-- TODO: replace with published ClipSync extension URL -->
+- **Android App (APK):** _[Download from GitHub Releases](https://github.com/shaeshanth2004/ClipSync/releases)_ <!-- TODO: replace with direct release APK URL if preferred -->
 
-## Status
-
-| Milestone | State |
-|---|---|
-| Plain TCP "Hello World!" | done |
-| Two-way JSON `hello` / `hello_ack` | done |
-| TLS with certificate fingerprint pinning | done |
-| Server: pairing, authentication, forget, auto-generated identity | done, tested with `test_client.py` |
-| Android: device list, pairing screen, Connect, Forget | done, verified on device |
-| mDNS discovery | next |
-| Clipboard sync | planned |
-| File transfer | planned |
-| Bluetooth fallback | planned |
-
-## How it works
-
-```
-Android app  ==== TLS over TCP :7777 ====>  Linux server (Python asyncio)
-   [4-byte big-endian length][UTF-8 JSON body]
-```
-
-- **Framing:** every message is a 4-byte big-endian length followed by that many bytes of JSON. Messages over 1,000,000 bytes are rejected.
-- **Identity of the laptop:** a self-signed certificate. The phone doesn't trust certificate authorities. It saves the certificate's **SHA-256 fingerprint** during pairing and refuses to talk to any other certificate afterwards.
-- **Identity of the phone:** a random device ID (created on first launch) plus a secret issued by the laptop during pairing. The laptop stores only a **hash** of the secret.
-
-### Protocol
-
-Every connection must start with `pair_request` or `auth`, or it is dropped (10 second limit for the first message).
-
-| Message | Direction | Purpose |
-|---|---|---|
-| `pair_request` `{device_id, name, commit}` | phone → laptop | Start pairing. `commit` is SHA-256 (hex) of the phone's nonce |
-| `pair_challenge` `{nonce}` | laptop → phone | Laptop's nonce |
-| `pair_reveal` `{nonce}` | phone → laptop | Phone reveals its nonce (laptop checks it against `commit`) |
-| `pair_ok` `{secret, server_name}` / `pair_denied` | laptop → phone | Result after the user confirms the code on the laptop |
-| `auth` `{device_id, secret}` | phone → laptop | Every later connection starts with this |
-| `auth_ok` / `auth_failed` | laptop → phone | Result |
-| `hello` → `hello_ack` | phone → laptop | Basic liveness exchange (needs auth) |
-| `forget` → `forget_ok` | phone → laptop | Removes this phone from the laptop (needs auth) |
-| `error` `{reason}` | laptop → phone | Anything refused |
-
-### Pairing and the 6-digit code
-
-1. The phone connects over TLS and records the fingerprint the laptop presents (no secrets are sent at this point).
-2. Commit, challenge, reveal: the phone commits to a random nonce first, the laptop answers with its own, then the phone reveals. Committing first stops a man-in-the-middle from grinding for a matching code.
-3. Both sides compute the same code:
-   `SHA-256("<server fingerprint>|<phone nonce>|<laptop nonce>|<device id>")`, take the first 4 bytes as a big-endian number, mod 1,000,000, zero-padded to 6 digits.
-   The fingerprint is 64 uppercase hex characters without colons, and nonces are the lowercase hex strings exactly as sent.
-4. The phone shows the code, the laptop terminal shows it too. If they match, type `y` on the laptop.
-5. The laptop creates a 256-bit secret, stores its hash, and sends the secret to the phone once. The phone saves the fingerprint, IP and secret. From then on it connects automatically with no typing.
-
-If someone sits between the phone and the laptop during pairing, the two sides see different fingerprints and therefore different codes. Answer `N`.
-
-### Security model
-
-Protected today:
-- **Eavesdropping and tampering:** the connection is encrypted and integrity-protected.
-- **Server impersonation:** the phone pins the saved fingerprint. If it ever changes, the app shows a warning instead of connecting (like SSH's "host key changed").
-- **Unknown clients:** nothing works until a device pairs or authenticates. Pairing is closed by default, opens only for 120 seconds with `--pair`, closes again after one success, and handles one request at a time.
-- **Man-in-the-middle during pairing:** defeated by the confirmation code with commit-then-reveal (about a 1 in 1,000,000 chance per attempt).
-- **Stolen server data:** `paired.json` holds only secret hashes, is created owner-only (`600`), and is written atomically. Secrets are compared in constant time, and failed auth costs a 1 second delay.
-
-Not covered yet:
-- The phone stores its secret in app-private storage, not in the Android Keystore.
-- No rate limiting beyond the 1 second delay, and no multi-user permissions.
-- A stolen `key.pem` lets someone impersonate the laptop. Keep it private.
-- Devices are found by typing an IP (mDNS discovery is next).
-
-## Repository layout
-
-```
-ClipSync/
-├── server.py            # Linux TLS server (pairing, auth, forget)
-├── test_client.py       # Python stand-in for the phone, for testing the server
-├── cert.pem, key.pem    # generated on first run (key.pem is secret)
-├── paired.json          # generated: paired devices (secret hashes only)
-├── client_state.json    # generated by test_client.py
-└── android/             # Android Studio project (Kotlin, Views)
-    └── app/src/main/java/com/example/clipsync/
-        ├── MainActivity.kt   # UI: device list, pairing screen, Forget
-        ├── Net.kt            # TLS + pinning, pairing code, pair/hello/forget
-        └── DeviceStore.kt    # device ID + saved laptops (SharedPreferences)
-```
-
-`.gitignore` should contain `key.pem`, `cert.pem`, `paired.json` and `client_state.json`.
-
-## Requirements
-
-- **Laptop:** Linux, Python 3.8+ (standard library only), `openssl` (used once to create the certificate)
-- **Phone:** Android (tested on Android 17), debugging enabled
-- **Dev machine:** Android Studio
-- Laptop and phone on the **same Wi-Fi network**
+---
 
 ## Quick start
 
-### 1. Run the server
+> On GNOME, you don't need to run any Python commands manually — the extension starts and manages the background server automatically. *(Not on GNOME? See [Running without GNOME](#running-without-gnome-optional-cli).)*
 
-```bash
-python3 -u server.py --pair
+### 1. Laptop (Linux + GNOME 50)
+
+1. Install the **ClipSync** GNOME Shell extension from the link above.
+2. Install required system tools (Python 3.8+ stdlib only, no `pip` packages):
+   ```bash
+   sudo apt install openssl avahi-utils wl-clipboard   # use xclip instead of wl-clipboard on X11
+   ```
+3. Allow ClipSync through the firewall (if using `ufw`):
+   ```bash
+   sudo ufw allow 7777/tcp    # TLS sync & file transfers
+   sudo ufw allow 5353/udp    # mDNS local discovery
+   ```
+
+### 2. Phone (Android)
+
+1. Download and install the latest **APK** from [GitHub Releases](https://github.com/shaeshanth2004/ClipSync/releases).
+2. Connect your phone and laptop to the **same Wi-Fi network**.
+3. Allow **Local network** (`ACCESS_LOCAL_NETWORK` on Android 17+) and **Notifications** (`POST_NOTIFICATIONS` on Android 13+) when prompted.
+
+---
+
+## Usage guide
+
+### Pair (one-time setup)
+1. **Laptop:** click the ClipSync top-bar icon → **Pair new phone…** (stays open for 120 s).
+2. **Phone:** open ClipSync, tap your laptop under **Nearby laptops** (or enter its LAN IP), and tap **Pair new laptop**.
+3. Confirm the 6-digit code (`XXX XXX`) matches on the **phone first**, then click **Match — Pair** on the **laptop**.
+
+### Connect
+- Tap the circular button in ClipSync to connect — it turns green and pops up a **Connected** notification. Tap again (or **Disconnect** in the ongoing notification) to stop.
+- Reconnects automatically after Wi-Fi switches or laptop restarts, and refreshes the laptop's IP via mDNS.
+
+### Clipboard sync
+- **Laptop → Phone (automatic):** copy text anywhere on your laptop while **Sync clipboard** is on in the top-bar menu, or click **Send clipboard now**.
+- **Phone → Laptop (one tap):** since Android blocks background clipboard reads, send via any of:
+  - **Quick Settings tile:** add **Send clipboard** to Quick Settings and tap it from any app.
+  - **Notification action:** tap **Send clipboard** on the ongoing ClipSync notification.
+  - **Share sheet:** select text → **Share → Send to laptop**.
+  - **In-app:** tap **Send clipboard to laptop**.
+- Clips marked sensitive by Android (e.g. passwords on Android 13+) are skipped automatically.
+
+### File transfer
+- **Phone → Laptop** *(saved to `~/Downloads/ClipSync/`)*:
+  - Tap **Send file to laptop** in the app, or select one or more files in Gallery / My Files → **Share → Send to laptop**.
+- **Laptop → Phone** *(saved to `Downloads/ClipSync/`)*:
+  - With the phone connected, click ClipSync in the top bar → **Send file…** and pick one or more files.
+  - Tap the **File transferred** popup notification on your phone to open the file.
+- Files stream as raw binary bytes (64 KiB chunks, up to 2 GiB), auto-rename on collision (`photo (1).jpg`), and are SHA-256 verified before saving.
+
+### Manage devices
+- **Switch laptops:** tap a laptop in **Your laptops** on the phone.
+- **Forget:** tap **Forget** on the phone (removes from both devices), or **Paired devices → Revoke device** from the GNOME top-bar menu.
+
+---
+
+## Features & roadmap
+
+- [x] Self-signed TLS 1.2+ with certificate fingerprint pinning (no CAs)
+- [x] Two-sided 6-digit SAS pairing (commit-then-reveal) + hashed per-device secrets
+- [x] Automatic LAN discovery (`_clipsync._tcp` via Avahi & Android `NsdManager`)
+- [x] Persistent background session (`ping`/`pong`, exponential backoff reconnect)
+- [x] Two-way clipboard sync (GNOME Shell 50 extension, Quick Settings tile, notification action, Share sheet)
+- [x] Two-way file transfer (raw binary streaming, SHA-256 verification, popup notifications)
+- [ ] Bluetooth fallback (RFCOMM + BLE discovery)
+- [ ] Android Keystore secret storage & mutual TLS
+
+---
+
+## Architecture & security
+
+```text
+Android app  ==== Persistent TLS session (:7777) ====>  Linux server (Python asyncio)
+   [4-byte length][UTF-8 JSON]  •  ping/pong, clipboard, file_offer
+
+Android app  ==== Dedicated TLS transfer (:7777) ====>  Linux server
+   [JSON control] + [exact `size` raw bytes] + [file_done SHA-256]  (role="transfer")
+
+GNOME extension / CLI  ==== Unix socket ($XDG_RUNTIME_DIR/clipsync.sock, 0600) ====>  Linux server
+
+mDNS discovery  <==== _clipsync._tcp (UDP 5353, Avahi ↔ Android NsdManager) ====>  LAN
 ```
 
-On the first run it creates `cert.pem` and `key.pem` itself and prints:
+**Protected today:**
+- **In-transit encryption & integrity:** TLS 1.2+ with pinned laptop certificate SHA-256 fingerprint (warns on identity change like SSH).
+- **Authentication & pairing:** pairing is closed by default (120 s window, single-use, commit-then-reveal 6-digit SAS code confirmed on both sides). All subsequent connections authenticate with `device_id` + 256-bit secret checked via `hmac.compare_digest` (1 s delay on failure).
+- **File safety:** filenames sanitized to basenames (no path traversal or dotfiles), never overwrites existing files, writes to hidden `.part` / `MediaStore` `IS_PENDING=1` and deletes on any error or SHA-256 mismatch, 2 GiB cap + free-space check. Outbound laptop files can only be registered over the owner-only (`0600`) Unix socket and pulled once within 5 minutes by the connected device(s) offered to.
+- **Local hygiene:** `cert.pem`, `key.pem`, and `paired.json` live in `~/.local/share/clipsync/` (`0700` dir, `0600` files) — outside the repo and outside the GNOME extension folder so extension updates never wipe pairings. Clipboard contents are never logged.
 
+**Not covered yet:**
+- The phone stores its pairing secret in app-private `SharedPreferences` rather than the Android Keystore.
+- Paired devices auto-accept incoming files into `Downloads/ClipSync/` (saved non-executable, never auto-opened).
+- No rate limiting beyond the 1 s delay on failed auth, and no mutual TLS yet. Keep `~/.local/share/clipsync/key.pem` private.
+
+<details>
+<summary><strong>Wire protocol &amp; 6-digit code details</strong></summary>
+
+Every TCP connection must send `pair_request` or `auth` within 10 s (max JSON frame size: 1,000,000 bytes).
+
+| Message | Direction | Purpose |
+|---|---|---|
+| `pair_request` `{device_id, name, commit}` | phone → laptop | Start pairing (`commit` = lowercase hex SHA-256 of phone nonce) |
+| `pair_challenge` `{nonce}` | laptop → phone | Laptop's 16-byte hex nonce |
+| `pair_reveal` `{nonce}` | phone → laptop | Phone reveals nonce (verified against `commit`) |
+| `pair_confirm` `{match}` | phone → laptop | Phone user confirms the 6-digit code |
+| `pair_ok` `{secret, server_name}` / `pair_denied` | laptop → phone | Result after laptop user also confirms |
+| `auth` `{device_id, secret, role?}` | phone → laptop | Authenticate session, or `role: "transfer"` for a separate file stream |
+| `auth_ok` `{name}` / `auth_failed` | laptop → phone | Auth result (`auth_failed` delayed 1 s) |
+| `ping` → `pong` | phone ↔ laptop | 15 s keepalive + revocation check (45 s idle timeout) |
+| `hello` → `hello_ack` | phone ↔ laptop | Basic liveness check |
+| `clipboard` `{id?, text}` → `clipboard_ok` `{id?}` | both | Clipboard text sync (max 200,000 chars) |
+| `file_offer` `{id, name, size, mime}` | both | Phone → laptop (answered `file_accept` / `file_reject`), or laptop → phone on session |
+| `file_pull` `{id}` → `file_data` `{id, name, size, mime}` | phone ↔ laptop | Pull an offered laptop file on a transfer connection |
+| *(raw binary stream)* | sender → receiver | Exact `size` bytes streamed in 64 KiB chunks |
+| `file_done` `{id, sha256}` → `file_ok` `{id, saved_as?, size?}` | sender ↔ receiver | SHA-256 verification before atomic commit |
+| `forget` → `forget_ok` | phone ↔ laptop | Remove phone from `paired.json` |
+| `error` `{id?, reason}` | laptop → phone | Refused or failed request |
+
+**6-digit SAS code:**
+`SHA-256("<SERVER_FP>|<nonce_p>|<nonce_s>|<device_id>")` → first 4 bytes as big-endian unsigned int mod `1,000,000`, zero-padded (`XXX XXX`). `SERVER_FP` is 64 uppercase hex chars without colons; nonces are lowercase hex as sent.
+
+</details>
+
+<details>
+<summary><strong>Repository layout</strong></summary>
+
+```text
+ClipSync/
+├── server/
+│   ├── server.py              # Linux TLS server, mDNS (Avahi), Unix socket, CLI, file transfer
+│   ├── server_extension.js    # GNOME Shell 50 extension source (packaged as extension.js)
+│   └── test_client.py         # Standalone Python test client
+└── app/src/main/
+    ├── AndroidManifest.xml
+    └── java/com/example/clipsync/
+        ├── MainActivity.kt             # UI: device list, pairing, Connect toggle, send clipboard/file
+        ├── Net.kt                      # TLS pinning, SAS pairing, streaming file upload/download
+        ├── DeviceStore.kt              # Device ID & paired laptops (SharedPreferences)
+        ├── Discovery.kt                # Android NSD mDNS discovery with LAN IPv4 subnet ranking
+        ├── ClipSyncService.kt          # Foreground service: persistent session, alerts, file receiver
+        ├── ClipboardSendActivity.kt    # Focus-acquiring trampoline for clipboard reads
+        ├── SendClipboardTileService.kt # Quick Settings tile ("Send clipboard")
+        ├── ShareActivity.kt            # Share-sheet target (text & single/multiple files)
+        ├── UiKit.kt                    # Shared UI helpers & dark palette
+        └── ConnectButton.kt            # Circular Connect / Disconnect button
 ```
-No server identity found, generating a new one...
-pairing is OPEN for 120 seconds
-listening (TLS) on 0.0.0.0:7777
-fingerprint: AB:CD:EF:...
-```
 
-Find the laptop's LAN IP with `hostname -I`, and allow the phone through the firewall:
+</details>
 
-```bash
-sudo ufw allow from 192.168.1.5 to any port 7777 proto tcp
-# or the whole subnet if the phone's IP changes:
-# sudo ufw allow from 192.168.1.0/24 to any port 7777 proto tcp
-```
+---
 
-An IP rule only reduces noise, it is not authentication.
+## Running without GNOME (optional CLI)
 
-### 2. Build and run the Android app
+If you're not on GNOME (or want to test from a terminal), run `server/server.py` from your normal desktop session (not `sudo`):
 
-- Template: **Empty Views Activity** (Kotlin).
-- Manifest permissions, above `<application>`:
-
-```xml
-<uses-permission android:name="android.permission.INTERNET" />
-<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
-```
-
-- On Android 17+ (API 37) the app asks for `ACCESS_LOCAL_NETWORK` at launch. Accept it, otherwise LAN connections just time out.
-
-### 3. Pair
-
-1. In the app, enter the laptop IP and tap **Pair new laptop**.
-2. A 6-digit code appears on the phone and in the server terminal.
-3. If they match, type `y` on the laptop. The laptop appears in the app's list.
-
-### 4. Use it
-
-- **Connect** authenticates with the saved fingerprint and secret and sends a `hello`.
-- **Forget** removes the phone from the laptop (the entry in `paired.json` is deleted) and then from the phone. If the laptop is offline, the app offers to remove it locally and shows the `--revoke` command to run later.
-
-### Server commands
-
-| Command | What it does |
+| Command | Action |
 |---|---|
-| `python3 -u server.py` | Run the server (pairing closed) |
-| `python3 -u server.py --pair` | Run with pairing open for 120 seconds |
-| `python3 server.py --list` | List paired devices with last-seen times |
-| `python3 server.py --revoke <id or prefix>` | Remove a paired device |
+| `python3 -u server/server.py` | Start server (pairing closed) |
+| `python3 -u server/server.py --pair` | Start server with pairing open for 120 s |
+| `python3 server/server.py --send` | Push laptop clipboard to connected phones |
+| `python3 server/server.py --send-file <path>` | Send a file to connected phones |
+| `python3 server/server.py --list` | List paired devices |
+| `python3 server/server.py --revoke <id>` | Revoke a paired device (ID or unique prefix) |
 
-To start over completely: stop the server, delete `cert.pem key.pem paired.json`, and start it again. Every phone must then pair again, and old pairings will show the identity-changed warning.
+<details>
+<summary><strong>Manual extension install &amp; local CLI testing</strong></summary>
 
-## Testing the server without a phone
+**Manual GNOME extension install:** copy `server/server_extension.js` (as `extension.js`) and `server/server.py` into `~/.local/share/gnome-shell/extensions/clipsync@shaeshanth2004.github.io/` with a `metadata.json` (`"shell-version": ["50"]`), log out and back in, then run `gnome-extensions enable clipsync@shaeshanth2004.github.io`.
 
+**Test without a phone:**
 ```bash
-python3 -u server.py --pair        # terminal A
-python3 test_client.py pair        # terminal B: compare codes, type y in terminal A
-python3 test_client.py hello       # auth_ok, then hello_ack
-python3 server.py --list           # shows the device
-python3 test_client.py forget      # forget_ok, entry removed
+python3 -u server/server.py --pair                 # terminal A
+python3 server/test_client.py pair                 # terminal B
+python3 server/test_client.py clipboard "hello"
+python3 server/test_client.py send-file README.md
+python3 server/test_client.py listen               # receives clipboard & --send-file into ./received/
+python3 server/test_client.py forget
 ```
 
-Other checks: restart the server without `--pair` (pairing should be refused), run `--revoke` and then `hello` (should get `auth_failed`), and edit `fp` in `client_state.json` (should print `SERVER IDENTITY CHANGED!`).
+**Reset identity completely:** stop the server, delete `~/.local/share/clipsync/{cert.pem,key.pem,paired.json}`, and restart.
 
-## Android test checklist
+</details>
 
-1. Pair from the app, compare the codes, type `y`. The laptop shows up in the list.
-2. **Connect** shows `Connected to linux-laptop`, and `--list` shows the phone.
-3. **Forget** empties the list and `--list` shows nothing.
-4. Pair again, run `--revoke <id>` on the laptop, tap **Connect**: the app says the laptop no longer recognizes the phone.
-5. Pair again, then delete `cert.pem key.pem paired.json` and restart the server: **Connect** shows the identity-changed warning.
+---
 
 ## Troubleshooting
 
 | Symptom | Likely cause / fix |
 |---|---|
-| App times out, server prints nothing | Packets aren't arriving. On Android 17 check the `ACCESS_LOCAL_NETWORK` permission, then firewall and router (below) |
+| App times out, server prints nothing | Check **Local network** permission on Android 17+, `sudo ufw status verbose`, and router client isolation |
+| Nearby laptops stays empty | Allow `sudo ufw allow 5353/udp` and verify `avahi-browse -rt _clipsync._tcp`. Already-paired laptops are hidden here (their IP refreshes automatically) |
 | `Connection refused` | Server isn't running, or wrong IP/port |
-| `pairing is closed` | Start the server with `--pair` (the window lasts 120 seconds) |
-| Server log: `message too large (369295618)` | A TLS client reached a plain-TCP server: an old server instance is still running. `pkill -f server.py` and restart |
-| App: identity-changed warning, or test client: `SERVER IDENTITY CHANGED!` | The laptop's certificate is different from the one saved. Expected after regenerating `cert.pem`. Forget the laptop and pair again, but only if you trust the network |
-| App: "no longer recognizes this phone" | The laptop's entry was revoked or `paired.json` was reset. Forget and pair again |
-| `test_client.py`: `FileNotFoundError: client_state.json` | Not paired yet. Run `python3 test_client.py pair` first |
-| Server seems silent | Output is in another terminal. Run `tty`, or restart it in the window you're watching |
-| Pairing hangs on the laptop | The server waits at `[y/N]`. If the phone gave up, press Enter once to clear it |
-| `openssl not found` on first run | `sudo apt install openssl` |
+| `pairing is closed` | Open pairing via **Pair new phone…** in the GNOME extension (or `--pair` in CLI mode) |
+| Identity-changed warning | Laptop's `cert.pem` changed — forget and pair again only if you trust the network |
+| "No longer recognizes this phone" | Revoked or `paired.json` reset — forget and pair again |
 | `Address already in use` | Another process owns 7777: `sudo ss -tlnp \| grep 7777` |
+| Stale mDNS announcers after a hard kill | `pkill avahi-publish-service` |
 
-**If the phone times out, in order:**
-1. **Android local network permission** (API 37 blocks LAN access without it, and TCP just times out). Or temporarily set `targetSdk = 36`.
-2. **Firewall:** `sudo ufw status verbose`, and `sudo dmesg | grep -i "UFW BLOCK" | tail`.
-3. **Do packets arrive?** `sudo tcpdump -ni any port 7777` while tapping the button.
-4. **Router client isolation:** try the phone's hotspot with the laptop connected to it.
-5. **Rule out the app:** run `python3 -m http.server 7777` and open `http://<laptop-ip>:7777` in the phone browser.
-
-Notes:
-- `nc -zv <ip> 7777` from the laptop only proves something is listening locally (it skips the firewall).
-- Wireless debugging working only proves laptop-to-phone connectivity.
-- `openssl s_client -connect <ip>:7777 </dev/null` shows the certificate and confirms the server speaks TLS.
-
-## Roadmap
-
-- [x] Plain TCP "Hello World!"
-- [x] Two-way JSON `hello` / `hello_ack`
-- [x] TLS with fingerprint pinning
-- [x] Server: pairing with code confirmation, auth, forget, `--list` / `--revoke`, auto-generated identity
-- [ ] Android: device list, pairing screen, Connect, Forget (written, awaiting on-device test)
-- [ ] **mDNS discovery** (`_clipsync._tcp`): the laptop advertises itself, the phone lists nearby laptops, so no more typing IPs
-- [ ] **Clipboard, Linux to phone** (writing the clipboard from the background is allowed on Android)
-- [ ] **Clipboard, phone to Linux** (background reads are blocked since Android 10, so start with a share sheet or Quick Settings tile)
-- [ ] **File transfer** on a separate connection with progress
-- [ ] **Bluetooth fallback** (RFCOMM for small messages, BLE for discovery)
-- [ ] Hardening: secrets in the Android Keystore, optional mutual TLS with a Keystore-backed phone key, better rate limiting
-
-## Design notes
-
-- **Linux clipboard:** X11 is simple. Wayland needs a data-control protocol that GNOME doesn't implement. Plan: one clipboard interface with several backends (X11, wlroots/KDE data-control, a small GNOME Shell extension over D-Bus, and a manual "send clipboard" mode that works everywhere), chosen at runtime from `XDG_SESSION_TYPE` and `XDG_CURRENT_DESKTOP`.
-- **Android clipboard:** background reads are blocked since Android 10, and One UI battery management may kill background services.
-- **Local network access:** Android 17 gates LAN access behind a runtime permission. `NsdManager` also offers a system picker as an alternative for discovery.
-- **Message evolution:** future types include `ping`/`pong`, `clipboard`, `file_offer`, `file_accept`, `file_reject`, with file bytes on a separate connection.
+---
 
 ## License
 
