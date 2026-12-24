@@ -88,6 +88,16 @@ function runCapture(argv, cancellable) {
 
 const hhmmss = () => GLib.DateTime.new_now_local().format('%H:%M:%S');
 
+function formatBytes(n) {
+    if (n < 1024)
+        return `${n} B`;
+    if (n < 1024 * 1024)
+        return `${(n / 1024).toFixed(1)} KB`;
+    if (n < 1024 * 1024 * 1024)
+        return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 function isCancelled(e) {
     return e instanceof GLib.Error && e.matches(Gio.io_error_quark(), Gio.IOErrorEnum.CANCELLED);
 }
@@ -487,6 +497,8 @@ export default class ClipSyncExtension extends Extension {
             this._loadDevices();
         } else if (line.includes('pairing denied') || line.includes('pairing timed out')) {
             this._endPairing(line.slice(line.indexOf('pairing')));
+        } else if ((m = line.match(/^file received from \w+:\s+(.+)\s+\((\d+) bytes\)\s*$/))) {
+            this._notify(`Received ${m[1]} (${formatBytes(Number(m[2]))}) → ~/Downloads/ClipSync`);
         } else if (line.startsWith('announcing')) {
             this._mdns = true;
             this._update();

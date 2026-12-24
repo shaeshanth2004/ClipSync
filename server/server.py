@@ -14,8 +14,12 @@ DB_PATH = os.path.join(DATA_DIR, "paired.json")
 
 RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/clipsync-{os.getuid()}"
 SOCK_PATH = os.path.join(RUNTIME_DIR, "clipsync.sock")
+DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads", "ClipSync")
 
 MAX_CLIPBOARD_CHARS = 200_000
+MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB max per file transfer
+FILE_CHUNK_SIZE = 65536                  # 64 KiB streaming chunk size
+FILE_READ_TIMEOUT = 60                   # seconds a transfer may stall before aborting
 PHONE_CONFIRM_TIMEOUT = 90   # seconds the phone user has to answer
 MAX_MSG = 1_000_000
 PORT = 7777
@@ -27,8 +31,9 @@ SESSION_IDLE_TIMEOUT = 45    # seconds a session may stay idle before the server
 
 pairing_open_until = 0.0
 pair_lock = None             # created in main() (needs the running event loop)
+file_save_lock = None        # created in main() (serializes collision-safe final renames)
 SERVER_FP = ""               # 64 uppercase hex chars, set in main()
-last_from_phone_hash = None  # echo suppression for future automatic laptop watchers
+last_from_phone_hash = None  # echo suppression for automatic laptop watchers
 
 # Persistent sessions: one per authenticated device_id.
 sessions = {}                # device_id -> Session
@@ -305,6 +310,130 @@ async def do_auth(writer, req):
     return None
 
 
+# ---------- file transfer helpers ----------
+def sanitize_filename(name):
+    """Strip paths, control chars, and leading dots so remote names stay inside DOWNLOADS_DIR."""
+    base = os.path.basename(str(name).replace("\\", "/"))
+    cleaned = "".join(ch for ch in base if 32 <= ord(ch) != 127 and ch not in "/\\")
+    cleaned = cleaned.strip().lstrip(".")
+    if len(cleaned) > 180:
+        stem, ext = os.path.splitext(cleaned)
+        ext = ext[:20]
+        cleaned = stem[:180 - len(ext)] + ext
+    if not cleaned or cleaned in (".", ".."):
+        return "file"
+    return cleaned
+
+
+def unique_dest_path(directory, filename):
+    """Return a non-existing path in [directory], appending ' (1)', ' (2)', ... on collision."""
+    candidate = os.path.join(directory, filename)
+    if not os.path.exists(candidate):
+        return filename, candidate
+    stem, ext = os.path.splitext(filename)
+    n = 1
+    while True:
+        alt_name = f"{stem} ({n}){ext}"
+        alt_path = os.path.join(directory, alt_name)
+        if not os.path.exists(alt_path):
+            return alt_name, alt_path
+        n += 1
+
+
+async def receive_file(reader, writer, device_id, offer):
+    """Receive one file on a dedicated transfer connection and save it into DOWNLOADS_DIR."""
+    transfer_id = str(offer.get("id") or secrets.token_hex(8))
+    if device_id not in load_db():
+        await reply(writer, {"type": "auth_failed"})
+        print(f"rejected file transfer from revoked device {device_id[:8]}")
+        return
+
+    size = offer.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0 or size > MAX_FILE_BYTES:
+        await reply(writer, {
+            "type": "file_reject",
+            "id": transfer_id,
+            "reason": f"invalid file size (max {MAX_FILE_BYTES} bytes)",
+        })
+        return
+
+    safe_name = sanitize_filename(offer.get("name", ""))
+    os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+    free_bytes = shutil.disk_usage(DOWNLOADS_DIR).free
+    if free_bytes < size + 10 * 1024 * 1024:
+        await reply(writer, {
+            "type": "file_reject",
+            "id": transfer_id,
+            "reason": "not enough free disk space on laptop",
+        })
+        return
+
+    part_path = os.path.join(DOWNLOADS_DIR, f".clipsync-{secrets.token_hex(8)}.part")
+    try:
+        fd = os.open(part_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except OSError as e:
+        await reply(writer, {"type": "file_reject", "id": transfer_id, "reason": str(e)})
+        return
+
+    try:
+        await reply(writer, {"type": "file_accept", "id": transfer_id})
+
+        hasher = hashlib.sha256()
+        remaining = size
+        with os.fdopen(fd, "wb") as f:
+            while remaining > 0:
+                chunk = await asyncio.wait_for(
+                    reader.read(min(FILE_CHUNK_SIZE, remaining)),
+                    FILE_READ_TIMEOUT,
+                )
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", remaining)
+                f.write(chunk)
+                hasher.update(chunk)
+                remaining -= len(chunk)
+
+        done = await asyncio.wait_for(read_msg(reader), FILE_READ_TIMEOUT)
+        if done.get("type") != "file_done" or str(done.get("id", "")) != transfer_id:
+            await reply(writer, {"type": "error", "id": transfer_id, "reason": "expected file_done"})
+            return
+
+        expected_sha = str(done.get("sha256", "")).lower()
+        actual_sha = hasher.hexdigest()
+        if len(expected_sha) != 64 or not hmac.compare_digest(actual_sha, expected_sha):
+            await reply(writer, {"type": "error", "id": transfer_id, "reason": "checksum mismatch"})
+            print(f"file checksum mismatch from {device_id[:8]} ({safe_name})")
+            return
+
+        async with file_save_lock:
+            saved_name, dest_path = unique_dest_path(DOWNLOADS_DIR, safe_name)
+            os.replace(part_path, dest_path)
+            part_path = None
+
+        print(f"file received from {device_id[:8]}: {saved_name} ({size} bytes)")
+        await reply(writer, {
+            "type": "file_ok",
+            "id": transfer_id,
+            "saved_as": saved_name,
+            "size": size,
+        })
+    finally:
+        if part_path is not None:
+            try:
+                os.unlink(part_path)
+            except FileNotFoundError:
+                pass
+
+
+async def handle_transfer(reader, writer, device_id):
+    """Handle one or more file transfers on a non-session connection."""
+    msg = await asyncio.wait_for(read_msg(reader), FIRST_MSG_TIMEOUT)
+    kind = msg.get("type")
+    if kind == "file_offer":
+        await receive_file(reader, writer, device_id, msg)
+    else:
+        await reply(writer, {"type": "error", "reason": "expected file_offer"})
+
+
 # ---------- connection handler ----------
 async def handle(reader, writer):
     global last_from_phone_hash
@@ -322,6 +451,11 @@ async def handle(reader, writer):
         else:
             await reply(writer, {"type": "error", "reason": "authenticate first"})
         if device_id is None:
+            return
+
+        # Dedicated file-transfer connections do NOT replace the persistent clipboard session.
+        if kind == "auth" and first.get("role") == "transfer":
+            await handle_transfer(reader, writer, device_id)
             return
 
         session = Session(device_id, writer)
@@ -466,8 +600,9 @@ def send_local_clipboard():
 
 # ---------- startup ----------
 async def main(open_pairing):
-    global pair_lock, pairing_open_until, SERVER_FP, sessions_lock
+    global pair_lock, file_save_lock, pairing_open_until, SERVER_FP, sessions_lock
     pair_lock = asyncio.Lock()
+    file_save_lock = asyncio.Lock()
     sessions_lock = asyncio.Lock()
     SERVER_FP = cert_fp_hex(CERT)
     if open_pairing:
