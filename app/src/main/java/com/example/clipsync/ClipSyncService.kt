@@ -1,5 +1,6 @@
 package com.example.clipsync
 
+import android.app.DownloadManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -28,6 +29,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 enum class SessionStatus { DISCONNECTED, CONNECTING, CONNECTED, RECONNECTING, ERROR }
@@ -43,7 +45,9 @@ class ClipSyncService : Service() {
     companion object {
         const val ACTION_STOP = "com.example.clipsync.ACTION_STOP"
         private const val CHANNEL_ID = "clipsync_foreground"
+        private const val CHANNEL_FILES_ID = "clipsync_files"
         private const val NOTIFICATION_ID = 1
+        private val fileNotifIds = AtomicInteger(100)
         private const val TAG = "ClipSyncService"
 
         private const val PING_INTERVAL_MS = 15_000L
@@ -267,6 +271,14 @@ class ClipSyncService : Service() {
                                 }
                             }
                         }
+                        "file_offer" -> {
+                            val id = msg.optString("id", "")
+                            val name = msg.optString("name", "file")
+                            val size = msg.optLong("size", -1L)
+                            if (id.isNotEmpty() && size in 0L..MAX_FILE_BYTES) {
+                                handleIncomingFileOffer(d, id, name, size)
+                            }
+                        }
                         "auth_failed" -> throw AuthRejectedException()
                         "error" -> {
                             val id = msg.optString("id", "")
@@ -352,6 +364,71 @@ class ClipSyncService : Service() {
         }
     }
 
+    private fun handleIncomingFileOffer(d: PairedDevice, transferId: String, name: String, size: Long) {
+        val appCtx = applicationContext
+        thread(name = "ClipSyncFileDownload") {
+            try {
+                val snapStart = current
+                if (snapStart.status == SessionStatus.CONNECTED) {
+                    publish(snapStart.copy(message = "Receiving $name…"))
+                }
+                val received = ClipSyncClient(store).receiveFile(d, appCtx, transferId) { done, total ->
+                    val pct = if (total > 0) ((done * 100) / total).toInt() else 100
+                    val s = current
+                    if (s.status == SessionStatus.CONNECTED) {
+                        publish(s.copy(message = "Receiving $name… $pct%"))
+                    }
+                }
+                val sizeStr = formatBytes(received.size)
+                Log.i(TAG, "Saved file from laptop: ${received.name} (${received.size} bytes)")
+                val snapDone = current
+                if (snapDone.status == SessionStatus.CONNECTED) {
+                    publish(snapDone.copy(message = "Saved ${received.name} ($sizeStr)"))
+                }
+                notifyFileReceived(received)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to receive $name ($size bytes): ${e.message}")
+                val snapErr = current
+                if (snapErr.status == SessionStatus.CONNECTED) {
+                    publish(snapErr.copy(message = "Couldn't receive $name: ${e.message ?: "error"}"))
+                }
+            }
+        }
+    }
+
+    private fun notifyFileReceived(file: ReceivedFile) {
+        val notifId = fileNotifIds.incrementAndGet()
+        val viewIntent = if (file.uri != null) {
+            Intent(Intent.ACTION_VIEW)
+                .setDataAndType(file.uri, file.mime)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        } else {
+            Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val pi = PendingIntent.getActivity(
+            this,
+            notifId,
+            viewIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = NotificationCompat.Builder(this, CHANNEL_FILES_ID)
+            .setContentTitle("File received")
+            .setContentText("${file.name} (${formatBytes(file.size)}) → Downloads/ClipSync")
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(notifId, n)
+    }
+
+    private fun formatBytes(n: Long): String = when {
+        n < 1024 -> "$n B"
+        n < 1024 * 1024 -> "%.1f KB".format(n / 1024.0)
+        n < 1024L * 1024 * 1024 -> "%.1f MB".format(n / (1024.0 * 1024.0))
+        else -> "%.2f GB".format(n / (1024.0 * 1024.0 * 1024.0))
+    }
+
     private fun sendOverSession(
         expectedFp: String,
         text: String,
@@ -414,12 +491,21 @@ class ClipSyncService : Service() {
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "ClipSync connection",
-                NotificationManager.IMPORTANCE_LOW
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    "ClipSync connection",
+                    NotificationManager.IMPORTANCE_LOW
+                )
             )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_FILES_ID,
+                    "Received files",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+            )
         }
     }
 
