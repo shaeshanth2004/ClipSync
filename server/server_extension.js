@@ -116,6 +116,7 @@ export default class ClipSyncExtension extends Extension {
         this._cancellable = new Gio.Cancellable();
         this._timers = new Set();
         this._sleepResolvers = new Set();
+        this._dbusSubs = new Set();
 
         const runtime = GLib.getenv('XDG_RUNTIME_DIR') || `/tmp/clipsync-${getUid()}`;
         this._sockPath = GLib.build_filenamev([runtime, 'clipsync.sock']);
@@ -171,6 +172,14 @@ export default class ClipSyncExtension extends Extension {
         for (const entry of this._sleepResolvers)
             entry.resolve();
         this._sleepResolvers.clear();
+        for (const subId of this._dbusSubs) {
+            try {
+                Gio.DBus.session.signal_unsubscribe(subId);
+            } catch (e) {
+                // ignore
+            }
+        }
+        this._dbusSubs.clear();
         this._cancellable?.cancel();
         this._closeDialog('_pairDialog');
         this._closeDialog('_deviceDialog');
@@ -499,6 +508,8 @@ export default class ClipSyncExtension extends Extension {
             this._endPairing(line.slice(line.indexOf('pairing')));
         } else if ((m = line.match(/^file received from \w+:\s+(.+)\s+\((\d+) bytes\)\s*$/))) {
             this._notify(`Received ${m[1]} (${formatBytes(Number(m[2]))}) → ~/Downloads/ClipSync`);
+        } else if ((m = line.match(/^file sent to \w+:\s+(.+)\s+\((\d+) bytes\)\s*$/))) {
+            this._notify(`Sent ${m[1]} (${formatBytes(Number(m[2]))}) to phone`);
         } else if (line.startsWith('announcing')) {
             this._mdns = true;
             this._update();
@@ -626,6 +637,119 @@ export default class ClipSyncExtension extends Extension {
         } catch (e) {
             this._setError(`Send clipboard failed: ${e.message}`);
         }
+    }
+
+    // ------------------------------------------------------------ file transfer (via XDG Desktop Portal)
+    _pickAndSendFiles() {
+        if (this._destroyed || !['running', 'external'].includes(this._state))
+            return;
+        this._indicator?.menu.close();
+
+        const bus = Gio.DBus.session;
+        const uniqueName = bus.get_unique_name();
+        if (!uniqueName) {
+            this._setError('Could not open file chooser (no D-Bus session).');
+            return;
+        }
+        const token = `clipsync_${GLib.uuid_string_random().replace(/-/g, '_')}`;
+        const sender = uniqueName.slice(1).replace(/\./g, '_');
+        const expectedPath = `/org/freedesktop/portal/desktop/request/${sender}/${token}`;
+
+        let subId = 0;
+        const cleanup = () => {
+            if (subId) {
+                this._dbusSubs.delete(subId);
+                try {
+                    bus.signal_unsubscribe(subId);
+                } catch (e) {
+                    // ignore
+                }
+                subId = 0;
+            }
+        };
+
+        subId = bus.signal_subscribe(
+            'org.freedesktop.portal.Desktop',
+            'org.freedesktop.portal.Request',
+            'Response',
+            expectedPath,
+            null,
+            Gio.DBusSignalFlags.NONE,
+            (_conn, _sender, _path, _iface, _signal, params) => {
+                cleanup();
+                if (this._destroyed)
+                    return;
+                try {
+                    const [response, results] = params.deepUnpack();
+                    if (response !== 0)
+                        return;
+                    const uris = results.uris?.deepUnpack() ?? [];
+                    const paths = uris
+                        .map(u => Gio.File.new_for_uri(u).get_path())
+                        .filter(p => !!p);
+                    if (paths.length > 0)
+                        this._offerFiles(paths);
+                } catch (e) {
+                    this._setError(`File chooser failed: ${e.message}`);
+                }
+            }
+        );
+        this._dbusSubs.add(subId);
+
+        const options = {
+            handle_token: new GLib.Variant('s', token),
+            multiple: new GLib.Variant('b', true),
+        };
+        bus.call(
+            'org.freedesktop.portal.Desktop',
+            '/org/freedesktop/portal/desktop',
+            'org.freedesktop.portal.FileChooser',
+            'OpenFile',
+            new GLib.Variant('(ssa{sv})', ['', 'Send file to phone', options]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            -1,
+            this._cancellable,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    cleanup();
+                    if (!isCancelled(e) && !this._destroyed)
+                        this._setError(`Could not open file chooser: ${e.message}`);
+                }
+            }
+        );
+    }
+
+    async _offerFiles(paths) {
+        let offered = 0;
+        let lastName = '';
+        for (const path of paths) {
+            if (this._destroyed)
+                return;
+            try {
+                const resp = await this._request({type: 'send_file', path});
+                if (!resp.ok) {
+                    this._notify(`Could not send file: ${resp.reason ?? 'unknown error'}`);
+                    return;
+                }
+                if (resp.sent === 0) {
+                    this._notify('No phone is connected right now.');
+                    return;
+                }
+                offered++;
+                lastName = resp.name ?? GLib.path_get_basename(path);
+            } catch (e) {
+                if (!isCancelled(e) && !this._destroyed)
+                    this._setError(`Send file failed: ${e.message}`);
+                return;
+            }
+        }
+        if (offered === 1)
+            this._notify(`Sending ${lastName} to phone…`);
+        else if (offered > 1)
+            this._notify(`Sending ${offered} files to phone…`);
     }
 
     // ------------------------------------------------------------ pairing
@@ -814,6 +938,7 @@ export default class ClipSyncExtension extends Extension {
         });
         menu.addMenuItem(this._syncSwitch);
         this._sendItem = add('Send clipboard now', () => this._sendNow());
+        this._sendFileItem = add('Send file…', () => this._pickAndSendFiles());
         menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._pairItem = add('Pair new phone…', () => this._startPairing());
@@ -907,6 +1032,7 @@ export default class ClipSyncExtension extends Extension {
             this._errorItem.label.text = `⚠ ${this._error}`;
 
         this._sendItem.setSensitive(up);
+        this._sendFileItem.setSensitive(up);
         this._pairItem.setSensitive(up && !pairing);
         this._fpItem.label.text = this._fingerprint ? `FP: ${this._fingerprint.slice(0, 23)}…` : 'FP: (not available)';
         this._fpItem.setSensitive(!!this._fingerprint);
