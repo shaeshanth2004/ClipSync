@@ -1,16 +1,20 @@
-import asyncio, hashlib, json, os, secrets, ssl, struct, sys, uuid
+import asyncio, hashlib, json, mimetypes, os, secrets, ssl, struct, sys, uuid
 
 HOST, PORT = "127.0.0.1", 7777   # same laptop; use the LAN IP from another machine
 STATE = "client_state.json"
+CHUNK_SIZE = 65536
+
 
 async def read_msg(r):
     (n,) = struct.unpack(">I", await r.readexactly(4))
     return json.loads(await r.readexactly(n))
 
+
 async def send(w, obj):
     body = json.dumps(obj).encode()
     w.write(struct.pack(">I", len(body)) + body)
     await w.drain()
+
 
 async def connect(pinned=None):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -23,6 +27,7 @@ async def connect(pinned=None):
         w.close()
         sys.exit(f"SERVER IDENTITY CHANGED!\n expected {pinned}\n got      {fp}")
     return r, w, fp
+
 
 async def pair():
     r, w, fp = await connect()
@@ -46,24 +51,92 @@ async def pair():
         print("server said:", resp)
     w.close()
 
-async def session(msg_type):
+
+async def session(msg_type, text=None):
     st = json.load(open(STATE))
     r, w, _ = await connect(pinned=st["fp"])   # fingerprint saved at pairing, no typing
     await send(w, {"type": "auth", "device_id": st["device_id"], "secret": st["secret"]})
     resp = await read_msg(r)
     print(resp)
     if resp.get("type") != "auth_ok":
+        w.close()
         return
-    await send(w, {"type": msg_type, "version": 1, "name": "test-client"})
+    if msg_type == "clipboard":
+        await send(w, {"type": "clipboard", "id": secrets.token_hex(8), "text": text})
+    else:
+        await send(w, {"type": msg_type, "version": 1, "name": "test-client"})
     print(await read_msg(r))
     if msg_type == "forget":
         os.remove(STATE)
     w.close()
+
+
+async def send_file(path):
+    if not os.path.isfile(path):
+        sys.exit(f"file not found: {path}")
+    size = os.path.getsize(path)
+    name = os.path.basename(path)
+    mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    transfer_id = secrets.token_hex(8)
+
+    st = json.load(open(STATE))
+    r, w, _ = await connect(pinned=st["fp"])
+    try:
+        # role="transfer" keeps any live clipboard session for this device_id open.
+        await send(w, {
+            "type": "auth",
+            "role": "transfer",
+            "device_id": st["device_id"],
+            "secret": st["secret"],
+        })
+        resp = await read_msg(r)
+        if resp.get("type") != "auth_ok":
+            sys.exit(f"auth failed: {resp}")
+
+        await send(w, {
+            "type": "file_offer",
+            "id": transfer_id,
+            "name": name,
+            "size": size,
+            "mime": mime,
+        })
+        decision = await read_msg(r)
+        if decision.get("type") != "file_accept":
+            sys.exit(f"server rejected file: {decision}")
+
+        hasher = hashlib.sha256()
+        sent = 0
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                w.write(chunk)
+                await w.drain()
+                hasher.update(chunk)
+                sent += len(chunk)
+                if size > 0:
+                    print(f"\rSending {name}: {sent}/{size} bytes ({sent * 100 // size}%)", end="", flush=True)
+        print()
+
+        await send(w, {
+            "type": "file_done",
+            "id": transfer_id,
+            "sha256": hasher.hexdigest(),
+        })
+        print(await read_msg(r))
+    finally:
+        w.close()
+
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
 if cmd == "pair":
     asyncio.run(pair())
 elif cmd in ("hello", "forget"):
     asyncio.run(session(cmd))
+elif cmd == "clipboard" and len(sys.argv) >= 3:
+    asyncio.run(session("clipboard", " ".join(sys.argv[2:])))
+elif cmd == "send-file" and len(sys.argv) == 3:
+    asyncio.run(send_file(sys.argv[2]))
 else:
-    print("usage: python3 test_client.py pair|hello|forget")
+    print("usage: python3 test_client.py pair|hello|forget|clipboard <text>|send-file <path>")

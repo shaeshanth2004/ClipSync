@@ -1,11 +1,16 @@
 package com.example.clipsync
 
+import android.content.Context
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import org.json.JSONObject
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
@@ -18,7 +23,10 @@ import javax.net.ssl.X509TrustManager
 
 const val PORT = 7777
 const val MAX_CLIPBOARD_CHARS = 200_000
+const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
 private const val MAX_MSG = 1_000_000
+private const val FILE_CHUNK_SIZE = 65_536
+private const val FILE_SOCKET_TIMEOUT_MS = 60_000
 
 class IdentityChangedException : Exception("The laptop's identity changed")
 class AuthRejectedException : Exception("The laptop no longer recognizes this phone")
@@ -27,7 +35,7 @@ class CodeRejectedException : Exception("The codes did not match")
 object Crypto {
     private val rng = SecureRandom()
 
-    private fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
+    fun hex(b: ByteArray) = b.joinToString("") { "%02x".format(it) }
     private fun sha256(b: ByteArray) = MessageDigest.getInstance("SHA-256").digest(b)
 
     fun sha256Hex(s: String) = hex(sha256(s.toByteArray(Charsets.UTF_8)))
@@ -56,6 +64,18 @@ class Conn(val socket: SSLSocket, val fingerprint: String) : Closeable {
         synchronized(writeLock) {
             out.writeInt(body.size)
             out.write(body)
+            out.flush()
+        }
+    }
+
+    fun writeRaw(buf: ByteArray, offset: Int, len: Int) {
+        synchronized(writeLock) {
+            out.write(buf, offset, len)
+        }
+    }
+
+    fun flush() {
+        synchronized(writeLock) {
             out.flush()
         }
     }
@@ -212,5 +232,171 @@ class ClipSyncClient(private val store: DeviceStore) {
                 throw IOException("The laptop did not confirm")
             }
         }
+    }
+
+    /**
+     * Streams a content [uri] to [d] over a dedicated transfer TLS connection (so the
+     * persistent clipboard session stays open). Returns the saved filename on the laptop.
+     */
+    fun sendFile(
+        d: PairedDevice,
+        context: Context,
+        uri: Uri,
+        onProgress: ((sentBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): String {
+        val resolver = context.contentResolver
+        val (name, queriedSize) = queryUriNameAndSize(context, uri)
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+
+        // If the content provider does not report a size upfront, spool once to cache so
+        // we can send an exact byte count in file_offer.
+        var tempFile: File? = null
+        val size: Long
+        val openStream: () -> InputStream
+        if (queriedSize != null && queriedSize >= 0) {
+            size = queriedSize
+            openStream = {
+                resolver.openInputStream(uri)
+                    ?: throw IOException("Could not open selected file")
+            }
+        } else {
+            val tmp = File.createTempFile("clipsync-upload-", ".tmp", context.cacheDir)
+            tempFile = tmp
+            val src = resolver.openInputStream(uri)
+                ?: throw IOException("Could not open selected file")
+            src.use { input ->
+                tmp.outputStream().use { out ->
+                    val buf = ByteArray(FILE_CHUNK_SIZE)
+                    var total = 0L
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_FILE_BYTES) {
+                            throw IOException("File is too large (max 2 GB)")
+                        }
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            size = tmp.length()
+            openStream = { tmp.inputStream() }
+        }
+
+        try {
+            if (size > MAX_FILE_BYTES) {
+                throw IOException("File is too large (max 2 GB)")
+            }
+
+            val transferId = Crypto.randomHex(8)
+            return openTls(d.ip, d.fp, soTimeoutMs = FILE_SOCKET_TIMEOUT_MS).use { conn ->
+                conn.send(
+                    JSONObject()
+                        .put("type", "auth")
+                        .put("role", "transfer")
+                        .put("device_id", store.deviceId)
+                        .put("secret", d.secret)
+                )
+                if (conn.read().optString("type") != "auth_ok") throw AuthRejectedException()
+
+                conn.send(
+                    JSONObject()
+                        .put("type", "file_offer")
+                        .put("id", transferId)
+                        .put("name", name)
+                        .put("size", size)
+                        .put("mime", mime)
+                )
+
+                val decision = conn.read()
+                when (decision.optString("type")) {
+                    "file_accept" -> Unit
+                    "auth_failed" -> throw AuthRejectedException()
+                    "file_reject" -> throw IOException(
+                        decision.optString("reason", "The laptop rejected the file")
+                    )
+                    else -> throw IOException(
+                        decision.optString("reason", "Unexpected reply from laptop")
+                    )
+                }
+
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buf = ByteArray(FILE_CHUNK_SIZE)
+                var sent = 0L
+                var lastReportMs = 0L
+
+                openStream().use { input ->
+                    while (sent < size) {
+                        val toRead = minOf(buf.size.toLong(), size - sent).toInt()
+                        val n = input.read(buf, 0, toRead)
+                        if (n <= 0) {
+                            throw IOException("File ended early ($sent of $size bytes)")
+                        }
+                        conn.writeRaw(buf, 0, n)
+                        digest.update(buf, 0, n)
+                        sent += n
+                        val nowMs = System.currentTimeMillis()
+                        if (onProgress != null && (nowMs - lastReportMs >= 100 || sent == size)) {
+                            lastReportMs = nowMs
+                            onProgress(sent, size)
+                        }
+                    }
+                }
+                conn.flush()
+
+                conn.send(
+                    JSONObject()
+                        .put("type", "file_done")
+                        .put("id", transferId)
+                        .put("sha256", Crypto.hex(digest.digest()))
+                )
+
+                val doneResp = conn.read()
+                if (doneResp.optString("type") != "file_ok") {
+                    throw IOException(doneResp.optString("reason", "The laptop could not save the file"))
+                }
+                doneResp.optString("saved_as", name)
+            }
+        } finally {
+            tempFile?.delete()
+        }
+    }
+
+    private fun queryUriNameAndSize(context: Context, uri: Uri): Pair<String, Long?> {
+        var name: String? = null
+        var size: Long? = null
+        val resolver = context.contentResolver
+        runCatching {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        name = cursor.getString(nameIdx)
+                    }
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val s = cursor.getLong(sizeIdx)
+                        if (s >= 0) size = s
+                    }
+                }
+            }
+        }
+        if (size == null) {
+            runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length >= 0) size = afd.length
+                }
+            }
+        }
+        val cleanName = name?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: "file"
+        return cleanName to size
     }
 }
