@@ -1,8 +1,11 @@
 package com.example.clipsync
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import org.json.JSONObject
 import java.io.Closeable
@@ -27,6 +30,13 @@ const val MAX_FILE_BYTES = 2L * 1024 * 1024 * 1024
 private const val MAX_MSG = 1_000_000
 private const val FILE_CHUNK_SIZE = 65_536
 private const val FILE_SOCKET_TIMEOUT_MS = 60_000
+
+data class ReceivedFile(
+    val name: String,
+    val size: Long,
+    val mime: String,
+    val uri: Uri?
+)
 
 class IdentityChangedException : Exception("The laptop's identity changed")
 class AuthRejectedException : Exception("The laptop no longer recognizes this phone")
@@ -79,6 +89,8 @@ class Conn(val socket: SSLSocket, val fingerprint: String) : Closeable {
             out.flush()
         }
     }
+
+    fun readRaw(buf: ByteArray, offset: Int, len: Int): Int = input.read(buf, offset, len)
 
     fun read(): JSONObject {
         val len = input.readInt()
@@ -398,5 +410,208 @@ class ClipSyncClient(private val store: DeviceStore) {
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: "file"
         return cleanName to size
+    }
+
+    /**
+     * Pulls an offered file from [d] over a dedicated transfer TLS connection, verifies
+     * its SHA-256 digest, and commits it atomically into Downloads/ClipSync.
+     */
+    fun receiveFile(
+        d: PairedDevice,
+        context: Context,
+        transferId: String,
+        onProgress: ((receivedBytes: Long, totalBytes: Long) -> Unit)? = null
+    ): ReceivedFile {
+        return openTls(d.ip, d.fp, soTimeoutMs = FILE_SOCKET_TIMEOUT_MS).use { conn ->
+            conn.send(
+                JSONObject()
+                    .put("type", "auth")
+                    .put("role", "transfer")
+                    .put("device_id", store.deviceId)
+                    .put("secret", d.secret)
+            )
+            if (conn.read().optString("type") != "auth_ok") throw AuthRejectedException()
+
+            conn.send(
+                JSONObject()
+                    .put("type", "file_pull")
+                    .put("id", transferId)
+            )
+
+            val meta = conn.read()
+            when (meta.optString("type")) {
+                "file_data" -> Unit
+                "auth_failed" -> throw AuthRejectedException()
+                else -> throw IOException(meta.optString("reason", "Could not download file"))
+            }
+
+            val safeName = sanitizeFileName(meta.optString("name", "file"))
+            val size = meta.optLong("size", -1L)
+            if (size < 0L || size > MAX_FILE_BYTES) {
+                throw IOException("Invalid file size: $size")
+            }
+            val mime = meta.optString("mime", "application/octet-stream")
+                .ifBlank { "application/octet-stream" }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                receiveViaMediaStore(conn, context, transferId, safeName, size, mime, onProgress)
+            } else {
+                receiveToAppDownloads(conn, context, transferId, safeName, size, mime, onProgress)
+            }
+        }
+    }
+
+    private fun receiveViaMediaStore(
+        conn: Conn,
+        context: Context,
+        transferId: String,
+        safeName: String,
+        size: Long,
+        mime: String,
+        onProgress: ((Long, Long) -> Unit)?
+    ): ReceivedFile {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ClipSync")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Could not create file in Downloads/ClipSync")
+
+        var committed = false
+        try {
+            val out = resolver.openOutputStream(uri)
+                ?: throw IOException("Could not open Downloads output stream")
+            val actualHex = out.use { stream ->
+                readExactAndHash(conn, size, stream, onProgress)
+            }
+            verifyFileDone(conn, transferId, actualHex)
+
+            val doneValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            resolver.update(uri, doneValues, null, null)
+            committed = true
+
+            val finalName = queryUriNameAndSize(context, uri).first
+            conn.send(JSONObject().put("type", "file_ok").put("id", transferId))
+            return ReceivedFile(finalName, size, mime, uri)
+        } finally {
+            if (!committed) {
+                runCatching { resolver.delete(uri, null, null) }
+            }
+        }
+    }
+
+    private fun receiveToAppDownloads(
+        conn: Conn,
+        context: Context,
+        transferId: String,
+        safeName: String,
+        size: Long,
+        mime: String,
+        onProgress: ((Long, Long) -> Unit)?
+    ): ReceivedFile {
+        val baseDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir
+        val dir = File(baseDir, "ClipSync").apply { mkdirs() }
+        val part = File(dir, ".clipsync-${Crypto.randomHex(8)}.part")
+        var committed = false
+        try {
+            val actualHex = part.outputStream().use { stream ->
+                readExactAndHash(conn, size, stream, onProgress)
+            }
+            verifyFileDone(conn, transferId, actualHex)
+
+            val dest = uniqueFile(dir, safeName)
+            if (!part.renameTo(dest)) {
+                throw IOException("Could not finalize downloaded file")
+            }
+            committed = true
+            conn.send(JSONObject().put("type", "file_ok").put("id", transferId))
+            return ReceivedFile(dest.name, size, mime, null)
+        } finally {
+            if (!committed) {
+                runCatching { part.delete() }
+            }
+        }
+    }
+
+    private fun readExactAndHash(
+        conn: Conn,
+        size: Long,
+        out: java.io.OutputStream,
+        onProgress: ((Long, Long) -> Unit)?
+    ): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(FILE_CHUNK_SIZE)
+        var received = 0L
+        var lastReportMs = 0L
+        while (received < size) {
+            val toRead = minOf(buf.size.toLong(), size - received).toInt()
+            val n = conn.readRaw(buf, 0, toRead)
+            if (n <= 0) throw IOException("Connection closed early ($received of $size bytes)")
+            out.write(buf, 0, n)
+            digest.update(buf, 0, n)
+            received += n
+            val nowMs = System.currentTimeMillis()
+            if (onProgress != null && (nowMs - lastReportMs >= 100 || received == size)) {
+                lastReportMs = nowMs
+                onProgress(received, size)
+            }
+        }
+        out.flush()
+        return Crypto.hex(digest.digest())
+    }
+
+    private fun verifyFileDone(conn: Conn, transferId: String, actualHex: String) {
+        val done = conn.read()
+        if (done.optString("type") != "file_done" || done.optString("id") != transferId) {
+            throw IOException("Expected file_done from laptop")
+        }
+        val expectedHex = done.optString("sha256", "").lowercase()
+        val match = expectedHex.length == 64 && MessageDigest.isEqual(
+            actualHex.toByteArray(Charsets.US_ASCII),
+            expectedHex.toByteArray(Charsets.US_ASCII)
+        )
+        if (!match) {
+            throw IOException("Checksum mismatch — discarded corrupted download")
+        }
+    }
+
+    private fun sanitizeFileName(raw: String): String {
+        val base = raw.replace('\\', '/').substringAfterLast('/')
+        val cleaned = buildString {
+            for (ch in base) {
+                if (ch.code >= 32 && ch.code != 127 && ch != '/' && ch != '\\') append(ch)
+            }
+        }.trim().trimStart('.')
+        val limited = if (cleaned.length > 180) {
+            val dot = cleaned.lastIndexOf('.')
+            if (dot in 1 until cleaned.length - 1) {
+                val ext = cleaned.substring(dot).take(20)
+                cleaned.substring(0, 180 - ext.length) + ext
+            } else {
+                cleaned.take(180)
+            }
+        } else {
+            cleaned
+        }
+        return if (limited.isEmpty() || limited == "." || limited == "..") "file" else limited
+    }
+
+    private fun uniqueFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var n = 1
+        while (true) {
+            candidate = File(dir, "$stem ($n)$ext")
+            if (!candidate.exists()) return candidate
+            n++
+        }
     }
 }
