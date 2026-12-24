@@ -2,8 +2,8 @@
 
 A lightweight, from-scratch local **Linux ↔ Android** companion app for **clipboard sync** and **file transfer** over your own Wi-Fi network — no cloud, no account, and its own encrypted protocol built with Python's standard library, a GNOME Shell 50 extension, and native Kotlin.
 
-- **GNOME Shell Extension:** _[Install on extensions.gnome.org (link coming soon)](https://extensions.gnome.org/)_ <!-- TODO: replace with published ClipSync extension URL -->
-- **Android App (APK):** _[Download from GitHub Releases](https://github.com/shaeshanth2004/ClipSync/releases)_ <!-- TODO: replace with direct release APK URL if preferred -->
+- **GNOME Shell Extension:** Awaiting review on [extensions.gnome.org](https://extensions.gnome.org/) *(install with the 1-line command below in the meantime)* <!-- TODO: replace with published ClipSync extension URL -->
+- **Android App (APK):** [Download from GitHub Releases](https://github.com/shaeshanth2004/ClipSync/releases)
 
 ---
 
@@ -13,12 +13,19 @@ A lightweight, from-scratch local **Linux ↔ Android** companion app for **clip
 
 ### 1. Laptop (Linux + GNOME 50)
 
-1. Install the **ClipSync** GNOME Shell extension from the link above.
-2. Install required system tools (Python 3.8+ stdlib only, no `pip` packages):
+1. Install the **ClipSync** GNOME Shell extension *(Awaiting review on extensions.gnome.org)*:
+   ```bash
+   curl -fsSL -o /tmp/clipsync.zip https://github.com/shaeshanth2004/ClipSync/releases/latest/download/clipsync@shaeshanth2004.github.io.shell-extension.zip && gnome-extensions install --force /tmp/clipsync.zip && rm -f /tmp/clipsync.zip
+   ```
+2. **Log out and log back in** (required on Wayland so GNOME loads the new extension), then enable it via the **Extensions** app or:
+   ```bash
+   gnome-extensions enable clipsync@shaeshanth2004.github.io
+   ```
+3. Install required system tools (Python 3.8+ stdlib only, no `pip` packages):
    ```bash
    sudo apt install openssl avahi-utils wl-clipboard   # use xclip instead of wl-clipboard on X11
    ```
-3. Allow ClipSync through the firewall (if using `ufw`):
+4. Allow ClipSync through the firewall (if using `ufw`):
    ```bash
    sudo ufw allow 7777/tcp    # TLS sync & file transfers
    sudo ufw allow 5353/udp    # mDNS local discovery
