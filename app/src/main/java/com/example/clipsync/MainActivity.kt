@@ -215,6 +215,7 @@ class MainActivity : AppCompatActivity() {
                         val msg = if (totalFiles == 1) "Sent $lastSaved to ${d.name}"
                         else "Sent $totalFiles files to ${d.name}"
                         setStatus(msg, Tone.OK)
+                        ClipSyncService.notifyFileSent(appCtx, msg)
                     }
                     .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
             }

@@ -1,5 +1,6 @@
 package com.example.clipsync
 
+import android.Manifest
 import android.app.DownloadManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -10,6 +11,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
@@ -45,8 +47,10 @@ class ClipSyncService : Service() {
     companion object {
         const val ACTION_STOP = "com.example.clipsync.ACTION_STOP"
         private const val CHANNEL_ID = "clipsync_foreground"
-        private const val CHANNEL_FILES_ID = "clipsync_files"
+        private const val CHANNEL_ALERTS_ID = "clipsync_alerts"
+        private const val LEGACY_FILES_CHANNEL_ID = "clipsync_files"
         private const val NOTIFICATION_ID = 1
+        private const val CONNECTED_NOTIF_ID = 2
         private val fileNotifIds = AtomicInteger(100)
         private const val TAG = "ClipSyncService"
 
@@ -105,6 +109,61 @@ class ClipSyncService : Service() {
         ): Boolean {
             val svc = instance ?: return false
             return svc.sendOverSession(expectedFp, text, onResult)
+        }
+
+        private fun canPostNotifications(context: Context): Boolean =
+            Build.VERSION.SDK_INT < 33 ||
+                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+
+        fun ensureAlertChannel(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(NotificationManager::class.java)
+                nm.deleteNotificationChannel(LEGACY_FILES_CHANNEL_ID)
+                nm.createNotificationChannel(
+                    NotificationChannel(
+                        CHANNEL_ALERTS_ID,
+                        "ClipSync alerts",
+                        NotificationManager.IMPORTANCE_HIGH
+                    ).apply {
+                        description = "Popup alerts when connected or when files finish transferring"
+                    }
+                )
+            }
+        }
+
+        fun postAlertNotification(
+            context: Context,
+            notifId: Int,
+            title: String,
+            body: String,
+            contentIntent: PendingIntent
+        ) {
+            if (!canPostNotifications(context)) return
+            ensureAlertChannel(context)
+            val n = NotificationCompat.Builder(context, CHANNEL_ALERTS_ID)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentIntent(contentIntent)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .build()
+            context.getSystemService(NotificationManager::class.java).notify(notifId, n)
+        }
+
+        fun notifyFileSent(context: Context, summary: String) {
+            val notifId = fileNotifIds.incrementAndGet()
+            val openIntent = PendingIntent.getActivity(
+                context,
+                notifId,
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            postAlertNotification(context, notifId, "File transferred", summary, openIntent)
         }
     }
 
@@ -227,6 +286,7 @@ class ClipSyncService : Service() {
 
                 publish(SessionSnapshot(SessionStatus.CONNECTED, d.fp, "Connected to $serverName"))
                 updateNotification("Connected to $serverName")
+                notifyConnected(serverName)
 
                 val currentConn = conn
                 pingTask = scheduler?.scheduleWithFixedDelay({
@@ -396,6 +456,23 @@ class ClipSyncService : Service() {
         }
     }
 
+    private fun notifyConnected(serverName: String) {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            CONNECTED_NOTIF_ID,
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        postAlertNotification(
+            this,
+            CONNECTED_NOTIF_ID,
+            "Connected",
+            "Connected to $serverName",
+            openIntent
+        )
+    }
+
     private fun notifyFileReceived(file: ReceivedFile) {
         val notifId = fileNotifIds.incrementAndGet()
         val viewIntent = if (file.uri != null) {
@@ -412,14 +489,13 @@ class ClipSyncService : Service() {
             viewIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val n = NotificationCompat.Builder(this, CHANNEL_FILES_ID)
-            .setContentTitle("File received")
-            .setContentText("${file.name} (${formatBytes(file.size)}) → Downloads/ClipSync")
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentIntent(pi)
-            .setAutoCancel(true)
-            .build()
-        getSystemService(NotificationManager::class.java).notify(notifId, n)
+        postAlertNotification(
+            this,
+            notifId,
+            "File transferred",
+            "${file.name} (${formatBytes(file.size)}) saved to Downloads/ClipSync",
+            pi
+        )
     }
 
     private fun formatBytes(n: Long): String = when {
@@ -499,13 +575,7 @@ class ClipSyncService : Service() {
                     NotificationManager.IMPORTANCE_LOW
                 )
             )
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_FILES_ID,
-                    "Received files",
-                    NotificationManager.IMPORTANCE_DEFAULT
-                )
-            )
+            ensureAlertChannel(this)
         }
     }
 
@@ -578,6 +648,9 @@ class ClipSyncService : Service() {
         scheduler?.shutdownNow()
         scheduler = null
         failAllPending(IOException("Disconnected"))
+        runCatching {
+            getSystemService(NotificationManager::class.java).cancel(CONNECTED_NOTIF_ID)
+        }
         if (current.status != SessionStatus.ERROR) {
             publish(SessionSnapshot(SessionStatus.DISCONNECTED, null, ""))
         }
