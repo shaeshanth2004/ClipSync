@@ -306,7 +306,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         nearbyList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        ipInput = ui.input("Laptop IP, e.g. 192.168.1.7")
+        ipInput = ui.input("Laptop IP, e.g. 192.168.xx.xx")
         pairBtn = ui.button("Pair new laptop") { startPairing() }
         cancelBtn = ui.button("Cancel", ButtonStyle.SECONDARY) {
             pairingCancelled = true

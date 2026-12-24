@@ -9,7 +9,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.clipsync"
+        applicationId = "io.github.shaeshanth2004.clipsync"
         minSdk = 24
         targetSdk = 37
         versionCode = 1
