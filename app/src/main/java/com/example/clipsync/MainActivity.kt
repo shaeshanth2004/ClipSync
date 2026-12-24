@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -56,6 +57,7 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile private var pairingCancelled = false
     private var pairing = false
+    @Volatile private var sendingFile = false
 
     private val sessionListener: (SessionSnapshot) -> Unit = { snap ->
         applySessionUi(snap, updateStatus = true)
@@ -65,6 +67,11 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
             if (results[localNetPermission] == true) startDiscoveryIfAllowed()
+        }
+
+    private val filePickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) sendFiles(uris)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -159,6 +166,61 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun pickFilesToSend() {
+        if (store.selected() == null) {
+            setStatus("Pair a laptop first", Tone.ERROR)
+            return
+        }
+        if (sendingFile) {
+            setStatus("A file transfer is already in progress", Tone.NEUTRAL)
+            return
+        }
+        filePickerLauncher.launch(arrayOf("*/*"))
+    }
+
+    private fun sendFiles(uris: List<Uri>) {
+        val d = store.selected()
+        if (d == null) {
+            setStatus("Pair a laptop first", Tone.ERROR)
+            return
+        }
+        if (sendingFile) return
+        sendingFile = true
+
+        val appCtx = applicationContext
+        val totalFiles = uris.size
+        setStatus(
+            if (totalFiles == 1) "Sending file to ${d.name}…"
+            else "Sending $totalFiles files to ${d.name}…",
+            Tone.NEUTRAL
+        )
+
+        thread(name = "ClipSyncFileUpload") {
+            var lastSaved = ""
+            val result = runCatching {
+                uris.forEachIndexed { index, uri ->
+                    val prefix = if (totalFiles > 1) "(${index + 1}/$totalFiles) " else ""
+                    lastSaved = client.sendFile(d, appCtx, uri) { sent, total ->
+                        val pct = if (total > 0) ((sent * 100) / total).toInt() else 100
+                        runOnUiThread {
+                            setStatus("Sending ${prefix}to ${d.name}… $pct%", Tone.NEUTRAL)
+                        }
+                    }
+                }
+            }
+            sendingFile = false
+            runOnUiThread {
+                result
+                    .onSuccess {
+                        val msg = if (totalFiles == 1) "Sent $lastSaved to ${d.name}"
+                        else "Sent $totalFiles files to ${d.name}"
+                        setStatus(msg, Tone.OK)
+                    }
+                    .onFailure { e -> setStatus(describe(e), Tone.ERROR) }
+            }
+        }
+    }
+
     // ---------- discovery ----------
     private fun startDiscoveryIfAllowed() {
         if (Build.VERSION.SDK_INT < 34) return
@@ -229,6 +291,10 @@ class MainActivity : AppCompatActivity() {
             addView(
                 ui.button("Send clipboard to laptop", ButtonStyle.SECONDARY) { sendClipboard() },
                 ui.params(topDp = 16)
+            )
+            addView(
+                ui.button("Send file to laptop", ButtonStyle.SECONDARY) { pickFilesToSend() },
+                ui.params(topDp = 10)
             )
         }
 
