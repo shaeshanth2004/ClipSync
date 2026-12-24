@@ -20,9 +20,10 @@ android {
 
     buildTypes {
         release {
+            // Disabled to avoid AGP 9 / R8 packageScope repackaging bug that causes
+            // IllegalAccessError on kotlin.collections.CollectionsKt__IterablesKt at startup.
             optimization {
-                enable = true
-                packageScope = setOf("androidx.**", "kotlin.**", "kotlinx.**")
+                enable = false
             }
         }
     }
